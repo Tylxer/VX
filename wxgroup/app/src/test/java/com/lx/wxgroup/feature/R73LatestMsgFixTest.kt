@@ -34,6 +34,10 @@ import java.io.File
  * - M5 把 LABEL_FORWARD 改回旧文案 ⇒ [redLinesUntouched] 变红。
  * - M6（P1）去掉 `ok == 0` 回滚分支的 `g0RefHooksMounted.set(false)`
  *     ⇒ [zeroHookedResetsIdempotentFlag] 变红。
+ *
+ * R73-D6 追加（现共 22 例）：`nativeStatus()` 的 g0 字段接线 + 同源计数，把首挂日志换成
+ * 随时可回读的 `op=forward sub=stat` 真值。M1 删 `g0Hooked=` / M2 把 `set(ok)` 写死 134 /
+ * M3 删首挂旁证日志，三条变异均有语义（marker 命中且替换后不同），对应锁全部变红。
  */
 class R73LatestMsgFixTest {
 
@@ -231,7 +235,125 @@ class R73LatestMsgFixTest {
         assertTrue("时间窗常量须保持 4000L", "WINDOW_MS: Long = 4000L" in src)
     }
 
+    // ---------------------------------------------------------- 3) R73-D6 stat 回读字段
+
+    /** 纯逻辑复刻：stat 里 g0Hooked 的展示格式，ok 原样上报（0 不得伪装成满）。 */
+    private fun statHooked(ok: Int, max: Int): String = "g0Hooked=$ok/$max"
+
+    /** 纯逻辑复刻：计数来源取自生产源码；写死 134 ⇒ 上报值脱离真实 ok。 */
+    private fun reportedHooked(ok: Int, src: String = source()): Int =
+        if ("g0HookedCount.set(ok)" in src) ok else 134
+
+    /** 纯逻辑复刻：ref 取不到时留 NA / 0，不得伪造新鲜度。 */
+    private fun statRef(kind: String?, msgId: Long?, ageMs: Long?): String =
+        "g0CachedAgeMs=${ageMs ?: "NA"} g0RefKind=${kind ?: "NA"} g0RefMsgId=${msgId ?: 0L}"
+
+    @Test
+    fun nativeStatusExposesG0Fields() {
+        val body = bodyOf(source(), "internal fun nativeStatus")
+        assertTrue("stat 必须回读挂载标志", "g0Mounted=" in body)
+        assertTrue("stat 必须回读同源钩子计数", "g0Hooked=" in body)
+        assertTrue("计数须取 AtomicInteger 当前值", "g0HookedCount.get()" in body)
+        assertTrue("分母须为宿主类总数", "G0_HOST_CLASSES.size" in body)
+        assertTrue("stat 必须回读缓存年龄", "g0CachedAgeMs=" in body)
+        assertTrue("stat 必须回读权威 ref 类型", "g0RefKind=" in body)
+        assertTrue("stat 必须回读权威 ref msgId", "g0RefMsgId=" in body)
+        assertTrue("字段须与门禁/快照同源取 ref", "cachedRef()" in body)
+        assertTrue("缓存时间戳须在读锁内取，防跨线程脏读", "synchronized(pressLock)" in body)
+    }
+
+    @Test
+    fun nativeStatusKeepsMountedEvidenceLog() {
+        // 首挂日志降级为「曾挂载」旁证，不能因为加了 stat 就删掉
+        assertTrue("FF g0-ref mounted 旁证日志必须保留",
+            "FF g0-ref mounted" in bodyOf(source(), "private fun installG0RefHooks"))
+    }
+
+    @Test
+    fun g0HookedCountTracksOk() {
+        val body = bodyOf(source(), "private fun installG0RefHooks")
+        assertTrue("计数必须在挂载循环内赋值", "g0HookedCount.set(ok)" in body)
+        assertTrue("赋值必须发生在 hookAll 之后（同源同值）",
+            body.indexOf("ok += hookAll") >= 0 &&
+                body.indexOf("g0HookedCount.set(ok)") > body.indexOf("ok += hookAll"))
+    }
+
+    @Test
+    fun statStillReachesNativeStatus() {
+        // 通道必须是既有 op=forward sub=stat，不新增接线
+        assertTrue("stat 分支必须仍调用 nativeStatus()",
+            "nativeStatus()" in bodyOf(source(), "fun probe(sub: String"))
+    }
+
+    @Test
+    fun g0HookedZeroIsReported() {
+        assertEquals("g0Hooked=0/134", statHooked(0, 134))
+        assertEquals("g0Hooked=134/134", statHooked(134, 134))
+        assertEquals("源码必须写 set(ok)，ok=0 时上报 0", 0, reportedHooked(0))
+        assertEquals(7, reportedHooked(7))
+    }
+
+    @Test
+    fun g0RefAbsentLeavesNaAndZero() {
+        assertEquals("g0CachedAgeMs=NA g0RefKind=NA g0RefMsgId=0", statRef(null, null, null))
+        assertEquals("g0CachedAgeMs=12 g0RefKind=TEXT g0RefMsgId=42", statRef("TEXT", 42L, 12L))
+    }
+
+    // 变异验证：先确认变异有语义（marker 命中 + 替换后确实变化），再看对应锁是否变红
+    @Test
+    fun mutationM1MissingHookedFieldIsDetected() {
+        val mutated = mutateLine(source(), "g0Hooked=") { "" }
+        assertFalse("删 g0Hooked 字段 ⇒ stat 字段锁必须变红",
+            "g0Hooked=" in bodyOf(mutated, "internal fun nativeStatus"))
+    }
+
+    @Test
+    fun mutationM2HardcodedCountIsDetected() {
+        val mutated = mutateLine(source(), "g0HookedCount.set(ok)") {
+            it.replace("g0HookedCount.set(ok)", "g0HookedCount.set(134)")
+        }
+        assertEquals("写死 134 掩盖 ok=0 挂载失败 ⇒ 逻辑复刻必须变红（上报值不再是真实 0）",
+            134, reportedHooked(0, mutated))
+    }
+
+    @Test
+    fun mutationM3MountedLogRemovalIsDetected() {
+        val mutated = mutateLine(source(), "FF g0-ref mounted classes=") { "" }
+        assertFalse("删首挂日志 ⇒ 旁证锁必须变红",
+            "FF g0-ref mounted" in bodyOf(mutated, "private fun installG0RefHooks"))
+    }
+
     // ---------------------------------------------------------- 工具
+
+    /** 按行取函数体（避免 CRLF 下整段 replace 造成「等价变异」假象）。 */
+    private fun bodyOf(src: String, signature: String): String {
+        val lines = src.lineSequence().toList()
+        val start = lines.indexOfFirst { it.trimStart().startsWith(signature) }
+        assertTrue("未找到函数：$signature", start >= 0)
+        var depth = 0
+        val sb = StringBuilder()
+        for (i in start until lines.size) {
+            val line = lines[i]
+            sb.append(line).append('\n')
+            for (c in line) {
+                if (c == '{') depth++
+                if (c == '}') depth--
+            }
+            if (depth <= 0) break
+        }
+        return sb.toString()
+    }
+
+    /** 按行索引变异，保证变异确有语义（按 marker 命中且替换后不同）。 */
+    private fun mutateLine(src: String, marker: String, transform: (String) -> String): String {
+        val lines = src.lineSequence().toMutableList()
+        val idx = lines.indexOfFirst { marker in it }
+        assertTrue("变异 marker 未命中：$marker", idx >= 0)
+        val next = transform(lines[idx])
+        assertTrue("等价变异无意义（替换后不变）：$marker", next != lines[idx])
+        lines[idx] = next
+        return lines.joinToString("\n")
+    }
 
     private fun source(): String {
         val rel = "app/src/main/java/com/lx/wxgroup/feature/ForceForward.kt"

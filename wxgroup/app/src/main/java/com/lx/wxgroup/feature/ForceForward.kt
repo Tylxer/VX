@@ -379,6 +379,12 @@ object ForceForward {
     /** g0 hook 延迟挂载幂等标志（业务 dex 冷启晚于 handleLoadPackage，首次长按时才挂） */
     private val g0RefHooksMounted = AtomicBoolean(false)
 
+    /**
+     * R73-D6：g0 成功挂上的钩子数，与 [installG0RefHooks] 的 `ok` / mounted 日志同源。
+     * 首挂日志只打一次且会被环形缓冲冲掉，本计数供 `op=forward sub=stat` 随时回读当前真值。
+     */
+    private val g0HookedCount = AtomicInteger(0)
+
     @Volatile
     private var lastPressAt = 0L
 
@@ -735,6 +741,7 @@ object ForceForward {
                 runCatching {
                     val cls = XposedHelpers.findClass(name, cl)
                     ok += hookAll(cls, "g0", cb)
+                    g0HookedCount.set(ok) // R73-D6：与 mounted 日志同源同值，供 stat 回读
                 }.onFailure { /* 单类失败不阻断其余：版本漂移/签名不符只少一个源 */ }
             }
             // P1：134 次 findClass/hookAll 全部失败（如冷启 dex 未就绪、probe("on") 抢跑）
@@ -2856,11 +2863,27 @@ object ForceForward {
         }
     }.getOrElse { "error=${it.javaClass.simpleName}" }
 
-    /** 原生菜单注入只读状态（复用 `op=forward sub=stat` 打印，不改 EntryReceiver） */
-    internal fun nativeStatus(): String =
-        "nativeInjectedOk=$nativeInjectedOk itemId=${NativeMenuGate.ITEM_ID} " +
+    /**
+     * 原生菜单注入只读状态（复用 `op=forward sub=stat` 打印，不改 EntryReceiver）。
+     *
+     * R73-D6：`FF g0-ref mounted` 首挂只打一次、且会被 5000 行环形缓冲冲掉 ⇒ 日志是历史快照，
+     * 不可作随时可回读判据。这里把 g0 当前真值挂到既有 stat 口：挂载标志、同源钩子计数、
+     * 缓存年龄、以及与门禁/快照同一取源函数 [cachedRef] 得到的权威 ref 字段。
+     * 全程只读：不清缓存、不新增 hook、不改开关。
+     */
+    internal fun nativeStatus(): String {
+        val ref = runCatching { cachedRef() }.getOrNull()
+        val cachedAt = synchronized(pressLock) { cachedG0At }
+        // 无有效缓存时报 NA：0 会被误读成「刚刚命中」
+        val age = if (ref == null || cachedAt <= 0L) "NA"
+        else (System.currentTimeMillis() - cachedAt).coerceAtLeast(0L).toString()
+        return "nativeInjectedOk=$nativeInjectedOk itemId=${NativeMenuGate.ITEM_ID} " +
             "group=${NativeMenuGate.GROUP_ID} order=${NativeMenuGate.ORDER} " +
-            "icon=${NativeMenuGate.ICON}"
+            "icon=${NativeMenuGate.ICON} " +
+            "g0Mounted=${g0RefHooksMounted.get()} " +
+            "g0Hooked=${g0HookedCount.get()}/${G0_HOST_CLASSES.size} " +
+            "g0CachedAgeMs=$age g0RefKind=${ref?.kind ?: "NA"} g0RefMsgId=${ref?.msgId ?: 0L}"
+    }
 
     // ------------------------------------------------------------ G1 探针（原生转发链路）
 
