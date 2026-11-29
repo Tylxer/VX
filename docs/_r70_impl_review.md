@@ -41,8 +41,13 @@ V1~V7 全数 PASS，无 FAIL。R70 落码与规格 §S3 动作 D / §S4 / §S5 �
   `notifyDeleted` 方法体无 `isEnabled()`；gate 仍在 `install()` `:54-56` 读一次、由生产调用方检查。
   探针直接调它 ⇒ 关开关拦不住，KDoc `:16-18` 与规格 §S4 gate 纠正一致，没有偷偷加 gate。
 
-**V1 小结**：四项全 PASS。唯一需真机前置确认（非本轮源码可证）的仍是 `HostConvDelete.install` 已调、
-日志有 `GCONV_DELNOTIFY installed` 且无 `no host classLoader` —— 规格 §S3 动作 D 已列，属真机 gate，不影响本轮 go/no-go。
+**V1 小结**：四项全 PASS。唯一需真机前置确认（非本轮源码可证）的是 `HostConvDelete.install` 已调、`hostCl` 非空。
+⚠️ **姿势更正（team-lead 自查 + 本复核 `[实证]` 复核确认）**：规格原写「日志有 `GCONV_DELNOTIFY installed`」**不可执行** ——
+`[实证]` 全 `app/src/main` 无此成功日志：`HostConvDelete.kt:31` 只有 `TAG = "GCONV_DELNOTIFY"` 常量，
+`:74/:78/:81` 仅在失败时打 warn（`no host classLoader` / `s4 单例链 fail` / `s4.b(...) fail`），install 成功不打日志。
+正确前置改为（主会话已据此改方案 §S3 动作 D）：先发 `op=gconvdel sub=stat`，读 `installed=true` + `armed=true` +
+`fired=false`（三行均由 `GconvDeleteProbe.kt:45-54` 真实回显，见 V4）；`installed=false` 则冷启后再 stat，仍 false 停手；
+另过滤日志中的 `no host classLoader` / `GCONV_DELNOTIFY ... fail`。属真机 gate，不影响源码 go/no-go。
 
 [DONE V1]
 
@@ -186,7 +191,7 @@ V1~V7 全数 PASS，无 FAIL。R70 落码与规格 §S3 动作 D / §S4 / §S5 �
 可交主会话按既定安排装机；本子代理不自行装机、不替用户决定真机动作。
 
 附带（非本轮 gate 范围、留给真机阶段执行，规格已写明）：空串实验必须最后做、`empty`/`missing` 各只发一次、
-进入前确认 `GCONV_DELNOTIFY installed` 且 `hostCl` 非空、命中日志指纹或肉眼跳动即急停、按四件套复位
-（含人工点开验消息），且三闸绿为台账转述、主会话装机前可自行复跑确认。
+进入前用 `op=gconvdel sub=stat` 读 `installed=true`+`armed=true`+`fired=false` 确认装好（原「查 `GCONV_DELNOTIFY installed` 日志」姿势不可执行，见 V1 更正；installed=false 冷启后再 stat，仍 false 停手，并过滤 `no host classLoader`/`GCONV_DELNOTIFY ... fail`）、
+命中日志指纹或肉眼跳动即急停、按四件套复位（含人工点开验消息），且三闸绿为台账转述、主会话装机前可自行复跑确认。
 
 [DONE ALL]
