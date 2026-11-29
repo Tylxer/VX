@@ -211,6 +211,14 @@ object MomentsExport {
     private const val PAGE = 100
     private const val MAX_ROWS_PER_RUN = 500
 
+    /**
+     * R100：每轮最多检查多少个历史 txt 是否需要去链接。
+     *
+     * 每次只读几百字节（干净的 txt 读到 `://` 判断前就结束），2000 个 ≈ 一两秒；
+     * 上限只是防止「两万个文件 + 全都要回写」把一轮拖长到用户以为卡死。
+     */
+    private const val CLEAN_TXT_PER_RUN = 2000
+
     /** `viddl` 探针按 id 有界查找的最多扫描行数（只读、不下载；超过仍没命中就报 notFound） */
     private const val VDDL_SCAN_MAX_ROWS = 20_000
 
@@ -754,12 +762,20 @@ object MomentsExport {
         // 索引**单轮建一次**（方案 Q2b）：真机 1029 个文件一轮 listFiles 是毫秒级，
         // 但每条动态重建会放大几百倍。开关关着就不建，别白扫盘。
         val snsIdx = if (config.copyImages) buildSnsIndex() else null
-        val exported = scanExportedIds(rootDir)
-        val nickCache = HashMap<String, String>()
+        /** R100：盘上已有的全部 txt（同趟扫描顺带收集，供轮末去链接） */
+        val legacyTxts = ArrayList<File>()
+        val exported = scanExportedIds(rootDir, legacyTxts)
+        val nameCache = HashMap<String, Pair<String?, String?>>()
         val cur = SnsScanCursor()
         var rows = 0
         var w = 0
         var sk = 0
+        /**
+         * R100：本轮把历史 txt 洗成「无链接」形态的条数。
+         * `>0` = 盘上确实有旧格式文件且已洗；`0` = **本轮没洗到**，不代表盘上干净
+         * （可能全被预算 `CLEAN_TXT_PER_RUN` 挡在下一轮，或本来就没有旧文件）。
+         */
+        var cleaned = 0
         var lm = 0
         var er = 0
         /** R28：因广告被跳过的条数（对账用 —— 开着除广告却一条都没跳过，说明判据可能失效） */
@@ -800,7 +816,7 @@ object MomentsExport {
                     sk++
                     continue
                 }
-                val nick = nickOf(row.userName, nickCache)
+                val (nick, remark) = nameOf(row.userName, nameCache)
                 if (!listHitResolved(c, row.userName, nick)) {
                     lm++
                     continue
@@ -811,7 +827,12 @@ object MomentsExport {
                     ad++
                     continue
                 }
-                val dir = File(MomentsLogic.exportDir(root, nick, row.userName, MomentsLogic.millisOf(row.createTime)))
+                // R99：目录按 wxid 锚定 —— 好友改昵称不再新建第二个文件夹；
+                // accountDir 内部还会把历史分裂出的同 wxid 目录并进来（幂等，进程内有缓存）。
+                val dir = File(
+                    MomentsLogic.accountDir(File(root), nick, row.userName, remark = remark),
+                    MomentsLogic.dayDir(MomentsLogic.millisOf(row.createTime)),
+                )
                 if (!dir.exists() && !dir.mkdirs()) {
                     er++
                     if (!pathLogged) {
@@ -882,6 +903,37 @@ object MomentsExport {
         listMiss.addAndGet(lm.toLong())
         adSkipped.addAndGet(ad.toLong())
 
+        // R100：历史 txt 去链接 —— **独立一轮**，与图片/视频回填同级。
+        // ⛔ 不能塞进主循环的 `txt.exists()` 分支：盘上有 txt 的行在去重处（`cur.first`）就
+        //   `continue` 了，挂在那儿一次都执行不到（复核 P0-1：命中率 0/几千）。
+        //   清洗不需要 row 的任何字段，只需要「盘上有哪些 txt」——即上面那趟扫描顺带收的列表。
+        // 空间不足已 abort 时不动盘（stop=true）。
+        if (!stop && legacyTxts.isNotEmpty()) {
+            val n = legacyTxts.size
+            // ⛔ 起点必须随轮次推进（复验 A）：每轮都从 0 开始的话，前 2000 个永远是同一批，
+            //   第 2001 个之后**永远轮不到** ⇒ 「历史 txt 全部去链接」不成立。
+            //   用轮次取模做轮转，不引入持久化游标（进程重启从 0 开始也无所谓，最多多扫一遍）。
+            val round = (runs.get() - 1).coerceAtLeast(0L)
+            val start = ((round * CLEAN_TXT_PER_RUN) % n).toInt()
+            var k = 0
+            var scanned = 0
+            while (k < n && k < CLEAN_TXT_PER_RUN) {
+                val f = legacyTxts[(start + k) % n]
+                k++
+                scanned++
+                if (cleanLegacyTxt(f)) cleaned++
+            }
+            // 不论改没改都打：`changed=0` 才可能是「盘上已干净」，不打就分不清「没洗」和「没轮到」
+            LogX.i("$TAG txt clean scanned=$scanned changed=$cleaned total=$n start=$start")
+        }
+        // R100b：磁盘目录整理 —— 同一 wxid 的多目录合并 + 有备注时改名成 `备注(wxid)`。
+        // ⛔ 不依赖导出名单：目录名是用户在文件管理器里直接看到的东西，
+        //   不能因为「这个好友不在导出名单」就让他永远看到一个认不出的旧名字（用户实测就是这么发现的）。
+        // ⛔ 必须排在 txt 清洗**之后**：清洗用的是本轮扫描出的旧路径，先改名会让那些 File 全部失效。
+        if (!stop) {
+            runCatching { tidyAccountDirs(rootDir) }
+                .onFailure { LogX.w("$TAG dir tidy THREW ${it.javaClass.simpleName}") }
+        }
         // R26 图片回填：主循环只在「本次真写 txt」时补图，已导出 txt 的动态在去重处就 continue 了，
         // 永远走不到拷贝 ⇒ 单独一轮补。⛔ 空间不足已 abort 时不再回填（stop=true）。
         if (snsIdx != null && !stop) {
@@ -905,19 +957,101 @@ object MomentsExport {
         //    但它们各自走了 `bail()` ⇒ 调 `abortRound()` 补上 streak 结算（R20 F-1）。
         //    ⇒ 「绕过 endRound」现在**只剩「不 reset」这一半**，另一半已补齐。
         notifyGate.endRound(clean)
-        return "$TAG export done rows=$rows written=$w skipped=$sk listMiss=$lm " +
+        return "$TAG export done rows=$rows written=$w skipped=$sk cleaned=$cleaned listMiss=$lm " +
             "adSkipped=$ad err=$er root=$root"
     }
 
     // ------------------------------------------------------------------ 辅助
 
     /**
+     * 磁盘目录整理（R100b）：同一 wxid 的多个目录并成一个，并在**有备注**时改成 `备注(wxid)`。
+     *
+     * 复用导出主循环同一条 [MomentsLogic.accountDir]（选主 / 合并 / 改名都在那儿，R99 已三轮复核 GO），
+     * 这里只负责「遍历目录 → 反解 wxid → 查显示名与备注」。
+     *
+     * ⛔ 查不到显示名就跳过（`nick=null`）：`want` 会退化成纯 wxid，复用既有空目录会把
+     *    `昵称(wxid)` 并进去并删掉，而没备注又不再改名 —— 与「让目录名可读」正好相反。
+     * ⛔ 只碰 `wxidFromDirName` 认得出账号形状的目录；认不出（`unknown`、纯昵称、`张(三)`）一概不动。
+     * ⛔ 与导出主循环共用同一份进程内缓存，重复调用是幂等的。
+     */
+    private fun tidyAccountDirs(root: File) {
+        // ⛔ 备注的权威来源是 `rcontact`：本地 `friend_cache` 可能还没同步到最新备注。
+        //   真机取证（wxid_l2ocidx1m40021）：rcontact.conRemark=菟纸姐姐，而
+        //   friend_cache.remark='' ⇒ 只读缓存的话「按备注改名」永远不触发。
+        //   refreshFriendNames 直读 rcontact 覆盖缓存（内部 30s 冷却 + 只更新已有行）。
+        runCatching { com.lx.wxgroup.core.ContactSqlSource.refreshFriendNames() }
+            .onFailure { LogX.w("$TAG dir tidy refresh names failed: ${it.javaClass.simpleName}") }
+        val dirs = runCatching { root.listFiles() }.getOrNull()
+            ?.filter { it.isDirectory }
+            .orEmpty()
+        if (dirs.isEmpty()) return
+        val cache = HashMap<String, Pair<String?, String?>>()
+        var renamed = 0
+        for (d in dirs) {
+            if (!d.exists()) continue // 前一次合并可能已经把这个目录搬空了
+            val wxid = MomentsLogic.wxidFromDirName(d.name) ?: continue
+            if (wxid == MomentsLogic.UNKNOWN_USER) continue
+            val (nick, remark) = nameOf(wxid, cache)
+            // ⛔ 查不到人就跳过（复验 P1-2）：nick=null 时 want 会退化成纯 `wxid`，
+            //   accountDir 会把 `昵称(wxid)` 并进一个纯 wxid 目录并删掉空壳，
+            //   而没有备注就再也不会改名 —— 与「让目录名可读」正好相反。
+            if (nick == null) continue
+            val keeper = runCatching {
+                // ⛔ create=false（复验 P1-1）：这里只整理**已存在**的目录。非规范名
+                //   （如 `张三( wxid_a)`，反解成功但 isAccountDirOf 尾部失配）会让 owned 为空，
+                //   create=true 就会在根目录造一堆空壳并自我认领（R99 P0-1 同型）。
+                MomentsLogic.accountDir(root, nick, wxid, create = false, remark = remark)
+            }.getOrNull() ?: continue
+            if (keeper.name != d.name) {
+                renamed++
+                LogX.i("$TAG dir tidy ${d.name} -> ${keeper.name}")
+            }
+        }
+        if (renamed > 0) LogX.i("$TAG dir tidy changed=$renamed dirs=${dirs.size}")
+    }
+
+    /**
+     * 历史 txt 去链接（R100）。返回 `true` = 真的回写过。
+     *
+     * ⛔ 判 `://` 之前必须 `readText()`（没有更省的文件级索引），但 txt 只有几百字节，
+     *   且不含 URL 时只读不写、不动 mtime ⇒ 每轮几千个文件也只有几十毫秒。
+     * ⛔ 只处理模块自己写的小文件；超过 64KB 的（用户手动塞进来的）直接跳过，绝不误改。
+     */
+    private fun cleanLegacyTxt(txt: File): Boolean {
+        if (txt.length() > 64 * 1024) return false
+        return runCatching {
+            val raw = txt.readText()
+            if (!raw.contains("://")) return@runCatching false
+            val slim = MomentsLogic.stripLinksInExportedText(raw)
+            if (slim == raw) return@runCatching false
+            // ⛔ 不原地截断写：先写 `xxx.txt.clean` 再 rename 覆盖。
+            //   原地写若被中途杀掉会留下**空 txt**，而 `txt.exists()` 会把它当成「已导出」⇒
+            //   这条动态永远不再重写，比丢一个文件更难发现。
+            val tmp = File(txt.parentFile, txt.name + ".clean")
+            tmp.writeText(slim)
+            // 真机 Android 的 rename 目标存在时是原子覆盖；Windows 上会返回 false ⇒ 退回删旧再 rename
+            // （此时中断最坏是丢这个 txt，下轮导出会重新写出来，不会留空壳）。
+            val done = tmp.renameTo(txt) || (txt.delete() && tmp.renameTo(txt))
+            if (!done) runCatching { tmp.delete() }
+            done
+        }.getOrElse {
+            LogX.w("$TAG txt clean fail ${txt.name}: ${it.javaClass.simpleName}")
+            false
+        }
+    }
+
+    /**
      * 扫导出目录，收集已导出的 snsId 集合（去重的依据）。
      *
      * 深度优先遍历，带guard：目录被用户改坏（环状符号链接之类）也不会死循环。
+     *
+     * @param txtSink R100：顺带把识别出的 txt 文件收进来（同一趟 `listFiles`，零额外 IO）。
+     *   历史 txt 去链接用 —— 那条清洗**不能**挂在主循环里（盘上有 txt 的行在去重处就
+     *   `continue` 了，挂在那儿一次都执行不到，复核 P0-1 实测命中率 0/几千）。
      */
-    private fun scanExportedIds(root: File): MutableSet<Long> {
+    private fun scanExportedIds(root: File, txtSink: MutableList<File>? = null): MutableSet<Long> {
         val out = HashSet<Long>()
+        var outFull = false
         val stack = ArrayDeque<File>()
         stack.addLast(root)
         var guard = 0
@@ -931,8 +1065,14 @@ object MomentsExport {
                 } else {
                     val id = MomentsLogic.parseExportedId(k.name)
                     if (id != null) {
-                        out.add(id)
-                        if (out.size >= SCAN_MAX_IDS) return out
+                        // ⛔ sink 不受 SCAN_MAX_IDS 截断（复验 B）：去重集合封顶是既有语义
+                        //   （主循环靠 `txt.exists()` 兜底），但清洗需要「盘上到底有哪些 txt」，
+                        //   跟着封顶会让 2 万个之后的文件对清洗永久不可见。
+                        txtSink?.add(k)
+                        if (!outFull) {
+                            out.add(id)
+                            if (out.size >= SCAN_MAX_IDS) outFull = true
+                        }
                     }
                 }
             }
@@ -941,23 +1081,25 @@ object MomentsExport {
     }
 
     /**
-     * wxid → 显示名。微信规则：有备注显示备注，否则昵称。
-     * friend_cache 由通讯录同步维护，查不到就返回 null（目录退化成纯 wxid）。
+     * wxid → `(显示名, 备注原文)`。微信规则：有备注显示备注，否则昵称。
+     * friend_cache 由通讯录同步维护，查不到就返回 `(null, null)`（目录退化成纯 wxid）。
+     *
+     * 第二个值是**备注原文**（没备注就是 null）：导出目录要靠它判断「该不该跟随改名」——
+     * 有备注时目录名必须等于 `备注(wxid)`；没备注时昵称怎么改都不动目录名（用户明确要求）。
      */
-    private fun nickOf(wxid: String?, cache: MutableMap<String, String>): String? {
+    private fun nameOf(
+        wxid: String?,
+        cache: MutableMap<String, Pair<String?, String?>>,
+    ): Pair<String?, String?> {
         val w = wxid?.trim().orEmpty()
-        if (w.isEmpty()) return null
+        if (w.isEmpty()) return Pair(null, null)
         cache[w]?.let { return it }
         val f = runCatching { GroupDb.current()?.findFriend(w) }.getOrNull()
-        val remark = f?.remark?.trim().orEmpty()
-        val nickname = f?.nickname?.trim().orEmpty()
-        val n = when {
-            remark.isNotEmpty() -> remark
-            nickname.isNotEmpty() -> nickname
-            else -> null
-        }
-        if (n != null) cache[w] = n
-        return n
+        val remark = f?.remark?.trim().orEmpty().ifEmpty { null }
+        val nickname = f?.nickname?.trim().orEmpty().ifEmpty { null }
+        val v = Pair<String?, String?>(remark ?: nickname, remark)
+        if (v.first != null || v.second != null) cache[w] = v
+        return v
     }
 
     /**
@@ -1630,7 +1772,7 @@ object MomentsExport {
      */
     private fun backfillImages(root: String, idx: SnsIndex): String {
         val st = ImgRoundStat()
-        val nickCache = HashMap<String, String>()
+        val nameCache = HashMap<String, Pair<String?, String?>>()
         val seen = HashSet<Long>()
         val cur = SnsScanCursor()
         // R27：从上一轮停下的位置接着扫；没有游标 / 游标是脏值 ⇒ 从最新开始（键集哨兵 MAX_VALUE）
@@ -1658,11 +1800,14 @@ object MomentsExport {
                 cur.advanceTo(row.createTime, row.snsId)
                 if (!seen.add(row.snsId)) continue
                 st.rows++
-                val nick = nickOf(row.userName, nickCache)
+                val (nick, remark) = nameOf(row.userName, nameCache)
+                // ⛔ create = false：回填只处理「已经有 txt」的行，这里只需定位目录。
+                // 若让它落盘，会给名单外/从没导出过的好友造一堆空文件夹（R99 复核 P0-1）。
                 val dir = File(
-                    MomentsLogic.exportDir(
-                        root, nick, row.userName, MomentsLogic.millisOf(row.createTime)
-                    )
+                    MomentsLogic.accountDir(
+                        File(root), nick, row.userName, create = false, remark = remark,
+                    ),
+                    MomentsLogic.dayDir(MomentsLogic.millisOf(row.createTime)),
                 )
                 // 没导出过 txt 的交给主循环（它同时会写 txt + 图），这里不重复处理
                 if (!File(dir, MomentsLogic.textFileName(row.snsId)).exists()) {
@@ -1738,7 +1883,7 @@ object MomentsExport {
      */
     private fun backfillVideos(root: String): String {
         val st = VidRoundStat()
-        val nickCache = HashMap<String, String>()
+        val nameCache = HashMap<String, Pair<String?, String?>>()
         val seen = HashSet<Long>()
         val cur = SnsScanCursor()
         val saved = runCatching { MomentsLogic.parseFillCursor(Kv.getString(Keys.MOMENTS_VIDEO_FILL_CURSOR)) }
@@ -1764,11 +1909,14 @@ object MomentsExport {
                 cur.advanceTo(row.createTime, row.snsId)
                 if (!seen.add(row.snsId)) continue
                 st.rows++
-                val nick = nickOf(row.userName, nickCache)
+                val (nick, remark) = nameOf(row.userName, nameCache)
+                // ⛔ create = false：回填只处理「已经有 txt」的行，这里只需定位目录。
+                // 若让它落盘，会给名单外/从没导出过的好友造一堆空文件夹（R99 复核 P0-1）。
                 val dir = File(
-                    MomentsLogic.exportDir(
-                        root, nick, row.userName, MomentsLogic.millisOf(row.createTime)
-                    )
+                    MomentsLogic.accountDir(
+                        File(root), nick, row.userName, create = false, remark = remark,
+                    ),
+                    MomentsLogic.dayDir(MomentsLogic.millisOf(row.createTime)),
                 )
                 // 没导出过 txt 的交给主循环（它同时会写 txt + 视频），这里不重复处理
                 if (!File(dir, MomentsLogic.textFileName(row.snsId)).exists()) {
@@ -1930,10 +2078,11 @@ object MomentsExport {
                 } else {
                     val c = cfg()
                     val dir = File(
-                        MomentsLogic.exportDir(
-                            c.root, nickOf(row.userName, HashMap()), row.userName,
-                            MomentsLogic.millisOf(row.createTime),
-                        )
+                        MomentsLogic.accountDir(
+                            File(c.root), nameOf(row.userName, HashMap()).first, row.userName,
+                            create = false,
+                        ),
+                        MomentsLogic.dayDir(MomentsLogic.millisOf(row.createTime)),
                     )
                     val hasUrl = MomentsLogic.snsVideoUrls(row.content).isNotEmpty()
                     val r = copyVideosForRow(row, dir, detail = false, st = null)

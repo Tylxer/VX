@@ -5,7 +5,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.time.ZoneId
 
 /**
@@ -756,5 +759,558 @@ class MomentsLogicTest {
         // f8 里只有 f1(mediaId) + f2(type=1 图文)，没有 f25
         val imageContent = hexOf("420c2a0a0a033939391001")
         assertEquals(0L, MomentsLogic.snsVideoEncKey(imageContent))
+    }
+
+    // ================================================================== 账户目录锚定 / 历史合并
+    //
+    // 背景（用户实测）：目录名是 `昵称(wxid)`，好友改昵称后下一次导出会新建一个目录，
+    // 旧目录原地留着 ⇒ 同一个好友出现两个文件夹。判据见 MomentsLogic 里本节的注释。
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private fun dayDirOf(root: File, user: String, day: String): File =
+        File(File(root, user), day).apply { assertTrue("mkdirs $path", exists() || mkdirs()) }
+
+    private fun put(root: File, user: String, day: String, name: String, body: String = "x"): File =
+        File(dayDirOf(root, user, day), name).apply { writeText(body, Charsets.UTF_8) }
+
+    /** root 下所有一级子目录名 */
+    private fun dirNames(root: File): Set<String> =
+        root.listFiles().orEmpty().filter { it.isDirectory }.map { it.name }.toSet()
+
+    /**
+     * ① 改名后复用旧目录：**不按新昵称新建，也不给旧目录改名**。
+     *
+     * 这是用户反馈的那个 bug 的最小复现：旧实现每次 userDir 都会得到 `李四(wxid_a)`。
+     */
+    @Test
+    fun accountDirKeepsOldNameWhenNickChanged() {
+        val root = tmp.newFolder("moments")
+        put(root, "张三(wxid_a)", "2026-06-10-0516", "1.txt", "old")
+        MomentsLogic.clearAccountDirCache()
+
+        val got = MomentsLogic.accountDir(root, "李四", "wxid_a")
+
+        assertEquals("张三(wxid_a)", got.name)
+        assertTrue(got.isDirectory)
+        assertFalse("不能按新昵称另建目录", File(root, "李四(wxid_a)").exists())
+        assertEquals(setOf("张三(wxid_a)"), dirNames(root))
+        assertTrue(File(got, "2026-06-10-0516/1.txt").isFile)
+    }
+
+    /**
+     * ② 两个重复目录被合并：文件全在主目录，源目录搬空后消失。
+     *
+     * 选主在这里**必须**落在 `李四(wxid_a)`（== 当前 want）。为了证明不是「碰巧最近修改」，
+     * 故意把 `张三(wxid_a)` 的 mtime 设得更新 —— 只有「want 优先」才可能选李四。
+     */
+    @Test
+    fun accountDirMergesDuplicateDirs() {
+        val root = tmp.newFolder("moments")
+        put(root, "张三(wxid_a)", "2026-06-10-0516", "1.txt", "old")
+        put(root, "李四(wxid_a)", "2026-06-10-0516", "2.txt", "new")
+        put(root, "张三(wxid_a)", "2026-06-11-0700", "3.txt", "old2")
+        val older = File(root, "张三(wxid_a)")
+        assertTrue("设置 mtime 失败，用例前提不成立", older.setLastModified(2_000_000_000_000L))
+
+        MomentsLogic.clearAccountDirCache()
+        val got = MomentsLogic.accountDir(root, "李四", "wxid_a")
+
+        assertEquals("李四(wxid_a)", got.name)
+        // 同名日期目录里的文件要并到一起，不同日期的目录整体搬过去
+        assertTrue(File(got, "2026-06-10-0516/1.txt").isFile)
+        assertTrue(File(got, "2026-06-10-0516/2.txt").isFile)
+        assertTrue(File(got, "2026-06-11-0700/3.txt").isFile)
+        assertEquals("old", File(got, "2026-06-10-0516/1.txt").readText())
+        assertEquals("old2", File(got, "2026-06-11-0700/3.txt").readText())
+        // 搬空的源目录必须删掉，否则用户还是看到两个文件夹
+        assertFalse(File(root, "张三(wxid_a)").exists())
+        assertEquals(setOf("李四(wxid_a)"), dirNames(root))
+    }
+
+    /**
+     * ③ 同名文件冲突：**保留目标、绝不覆盖**，源文件也不许删（跳过 ≠ 丢弃）。
+     *
+     * 覆盖在真机上就是「用户原来那张图/那段文字凭空变样」，比多一个目录严重得多。
+     */
+    @Test
+    fun accountDirNeverOverwritesOnConflict() {
+        val root = tmp.newFolder("moments")
+        put(root, "李四(wxid_a)", "2026-06-10-0516", "1.txt", "KEEPER")
+        put(root, "张三(wxid_a)", "2026-06-10-0516", "1.txt", "SOURCE")
+        MomentsLogic.clearAccountDirCache()
+
+        val got = MomentsLogic.accountDir(root, "李四", "wxid_a")
+
+        assertEquals("KEEPER", File(got, "2026-06-10-0516/1.txt").readText())
+        assertEquals("SOURCE", File(root, "张三(wxid_a)/2026-06-10-0516/1.txt").readText())
+        assertTrue("还有跳过项时不能删源目录", File(root, "张三(wxid_a)").isDirectory)
+    }
+
+    /** ④ 早期版本的纯 wxid 目录也要认（不能因为没括号就当陌生人另建一个） */
+    @Test
+    fun accountDirRecognizesBareWxidDir() {
+        val root = tmp.newFolder("moments")
+        put(root, "wxid_a", "2026-06-10-0516", "1.txt")
+        MomentsLogic.clearAccountDirCache()
+
+        val got = MomentsLogic.accountDir(root, "张三", "wxid_a")
+
+        assertEquals("wxid_a", got.name)
+        assertFalse(File(root, "张三(wxid_a)").exists())
+    }
+
+    /** ⑤ wxid 为空 / UNKNOWN_USER：不认领、不归并，直接按昵称落目录（未知用户不能混在一起） */
+    @Test
+    fun accountDirWithBlankWxidDoesNotMerge() {
+        val root = tmp.newFolder("moments")
+        put(root, "张三(wxid_a)", "2026-06-10-0516", "1.txt")
+        put(root, "someone", "2026-06-10-0516", "2.txt")
+        MomentsLogic.clearAccountDirCache()
+
+        val got = MomentsLogic.accountDir(root, "张三", null)
+
+        assertEquals("张三", got.name)
+        assertTrue(File(root, "张三").isDirectory)
+        // 已有目录一个都不能被动到
+        assertTrue(File(root, "张三(wxid_a)/2026-06-10-0516/1.txt").isFile)
+        assertTrue(File(root, "someone/2026-06-10-0516/2.txt").isFile)
+
+        val unknown = MomentsLogic.accountDir(root, null, MomentsLogic.UNKNOWN_USER)
+        assertEquals(MomentsLogic.UNKNOWN_USER, unknown.name)
+    }
+
+    /**
+     * ⑥ 昵称含括号：`张(三)(wxid_a)` 要能认出；`老王(wxid_a2)` 是**别人**的目录，不能误认。
+     *
+     * 后半条是变异守门员：匹配写成 `contains(wxid)` 时，`老王(wxid_a2)` 会被认成 wxid_a，
+     * 文件被搬走、目录被删 —— 本用例必须变红。
+     */
+    @Test
+    fun accountDirHandlesNickContainingParens() {
+        val root = tmp.newFolder("moments")
+        put(root, "张(三)(wxid_a)", "2026-06-10-0516", "1.txt", "mine")
+        put(root, "老王(wxid_a2)", "2026-06-10-0516", "2.txt", "others")
+        put(root, "赵(三)", "2026-06-10-0516", "3.txt", "third")
+        MomentsLogic.clearAccountDirCache()
+
+        val got = MomentsLogic.accountDir(root, "张(三)", "wxid_a")
+
+        assertEquals("张(三)(wxid_a)", got.name)
+        assertEquals("mine", File(got, "2026-06-10-0516/1.txt").readText())
+        // 别人的目录必须原封不动（名字里只是「包含」wxid_a）
+        assertEquals("others", File(root, "老王(wxid_a2)/2026-06-10-0516/2.txt").readText())
+        assertTrue(File(root, "赵(三)/2026-06-10-0516/3.txt").isFile)
+        assertEquals(setOf("张(三)(wxid_a)", "老王(wxid_a2)", "赵(三)"), dirNames(root))
+    }
+
+    /**
+     * ⑦ 幂等：第二次调用 `moved=0`，冲突文件仍在原位；命中缓存时连扫描都不做。
+     *
+     * 这里必须清一次缓存再调，才能测到「真实扫描也不会重复搬」而不是「缓存直接短路了」。
+     */
+    @Test
+    fun accountDirSecondCallMovesNothing() {
+        val root = tmp.newFolder("moments")
+        put(root, "张三(wxid_a)", "2026-06-10-0516", "1.txt", "SOURCE")   // 冲突
+        put(root, "张三(wxid_a)", "2026-06-10-0516", "9.txt", "MOVE")     // 可搬
+        put(root, "李四(wxid_a)", "2026-06-10-0516", "1.txt", "KEEPER")
+        val logs = ArrayList<String>()
+        MomentsLogic.logSink = { _, msg -> logs.add(msg) }
+        try {
+            MomentsLogic.clearAccountDirCache()
+            val first = MomentsLogic.accountDir(root, "李四", "wxid_a")
+            val line1 = logs.firstOrNull { it.startsWith("DIRMERGE") }.orEmpty()
+            assertEquals(
+                "DIRMERGE wxid=wxid_a keeper=李四(wxid_a) moved=1 skipped=1 dropped=0 failed=0", line1
+            )
+            assertTrue(File(first, "2026-06-10-0516/9.txt").isFile)
+
+            // 缓存命中：不再扫目录、不再打合并日志
+            logs.clear()
+            MomentsLogic.accountDir(root, "李四", "wxid_a")
+            assertTrue("命中缓存时不该重复扫描/合并，实际: $logs", logs.isEmpty())
+
+            // 清缓存 = 走完整真实扫描：只应跳过冲突文件，不再搬任何东西
+            logs.clear()
+            MomentsLogic.clearAccountDirCache()
+            val second = MomentsLogic.accountDir(root, "李四", "wxid_a")
+            val line2 = logs.firstOrNull { it.startsWith("DIRMERGE") }.orEmpty()
+            assertEquals(first.name, second.name)
+            assertTrue("第二次不该再搬文件，实际: $line2", line2.contains("moved=0"))
+            assertTrue("冲突文件应被跳过，实际: $line2", line2.contains("skipped=1"))
+            assertEquals("SOURCE", File(root, "张三(wxid_a)/2026-06-10-0516/1.txt").readText())
+        } finally {
+            MomentsLogic.logSink = null
+            MomentsLogic.clearAccountDirCache()
+        }
+    }
+
+    /** 缓存键必须含 root + wxid：同一 root 下不同好友、不同 root 下同一 wxid 都不能串 */
+    @Test
+    fun accountDirCacheIsPerRootAndPerWxid() {
+        val r1 = tmp.newFolder("m1")
+        val r2 = tmp.newFolder("m2")
+        put(r1, "张三(wxid_a)", "2026-06-10-0516", "1.txt")
+        put(r1, "李四(wxid_b)", "2026-06-10-0516", "2.txt")
+        put(r2, "老张(wxid_a)", "2026-06-10-0516", "3.txt")
+        MomentsLogic.clearAccountDirCache()
+        try {
+            assertEquals("张三(wxid_a)", MomentsLogic.accountDir(r1, "张三", "wxid_a").name)
+            // 同一 root 换好友：串了就会返回 张三(wxid_a)
+            assertEquals("李四(wxid_b)", MomentsLogic.accountDir(r1, "李四", "wxid_b").name)
+            // 换 root：串了就会返回 张三(wxid_a) 而不是本 root 自己的目录
+            assertEquals("老张(wxid_a)", MomentsLogic.accountDir(r2, "张三", "wxid_a").name)
+            // 顺带守住「已存在就锚定」：老张这个名字不会被改成 张三(wxid_a)
+            assertEquals(setOf("老张(wxid_a)"), dirNames(r2))
+        } finally {
+            MomentsLogic.clearAccountDirCache()
+        }
+    }
+
+    // ================================================================== 导出正文（纯链接不写进 txt）
+
+    @Test
+    fun looksLikeUrlOnlySemantics() {
+        assertTrue(MomentsLogic.looksLikeUrlOnly("http://shmmsns.qpic.cn/mmsns/abc/0"))
+        assertTrue(MomentsLogic.looksLikeUrlOnly("ftp://example.com/a"))
+        // 有空格 = 人写的文字（哪怕带链接）
+        assertFalse(MomentsLogic.looksLikeUrlOnly("看这个 http://a.b/c"))
+        // 多行 = 有正文结构
+        assertFalse(MomentsLogic.looksLikeUrlOnly("第一行\nhttp://a.b/c"))
+        assertFalse(MomentsLogic.looksLikeUrlOnly("普通正文"))
+        assertFalse(MomentsLogic.looksLikeUrlOnly(""))
+    }
+
+    /**
+     * ⑧ 纯图片动态：库里的「正文」就是一条 CDN 链接 ⇒ 正文段写 `(无文字)`。
+     *
+     * ⑨ 而且整篇 txt 不再出现任何 URL（媒体段已取消），见 [renderTextWritesNoMediaUrlSection]。
+     */
+    @Test
+    fun renderTextReplacesUrlOnlyBodyWhenMediaExists() {
+        val url = "http://shmmsns.qpic.cn/mmsns/abc/0"
+        val content = (byteArrayOf(0x00) + url.toByteArray(Charsets.UTF_8) + byteArrayOf(0x00))
+        val item = MomentsLogic.Item(
+            snsId = 1L, wxid = "wxid_a", nick = "张三", createTime = 0L,
+            type = 1, sourceType = 0, localFlag = 0, content = content,
+        )
+        val t = MomentsLogic.renderText(item, SH)
+        val body = t.substringAfter("---- 正文 ----\n").substringBefore('\n')
+        assertEquals(MomentsLogic.NO_BODY_TEXT, body)
+        assertFalse("媒体段已取消，txt 里不该再有它", t.contains("---- 媒体 ----"))
+        assertFalse("整篇不该出现 CDN 链接", t.contains("qpic.cn"))
+        assertEquals(MomentsLogic.NO_BODY_TEXT, MomentsLogic.bodyForExport(content))
+    }
+
+    /**
+     * ⑨ 媒体段整体取消（用户原话「其他链接也取消」）。
+     *
+     * 真机反例：有文字 + 有图片的动态，`---- 媒体 ----` 段会把 CDN 链接整串写进文本文件，
+     * 用户要的是「能读的文字」，不是下载清单。
+     */
+    @Test
+    fun renderTextWritesNoMediaUrlSection() {
+        val url = "http://shmmsns.qpic.cn/mmsns/abc/0"
+        val blob = "今天天气真好".toByteArray(Charsets.UTF_8) +
+            byteArrayOf(0x01) + url.toByteArray(Charsets.UTF_8)
+        val item = MomentsLogic.Item(
+            snsId = 3L, wxid = "wxid_a", nick = "张三", createTime = 0L,
+            type = 1, sourceType = 0, localFlag = 0, content = blob,
+        )
+        val t = MomentsLogic.renderText(item, SH)
+        assertTrue("正文要留着", t.contains("今天天气真好"))
+        assertFalse("不该再写媒体段", t.contains("---- 媒体 ----"))
+        assertFalse("整篇不许出现媒体 URL", t.contains("qpic.cn"))
+    }
+
+    /** ⑧b 文字正文不受影响：真正的文字、文字夹链接都不能被吃掉 */
+    @Test
+    fun renderTextKeepsRealText() {
+        val item = MomentsLogic.Item(
+            snsId = 2L, wxid = "wxid_a", nick = "张三", createTime = 0L,
+            type = 1, sourceType = 0, localFlag = 0,
+            content = "\u0000今天天气不错\u0001".toByteArray(Charsets.UTF_8),
+        )
+        val t = MomentsLogic.renderText(item, SH)
+        assertTrue(t.contains("今天天气不错"))
+        assertFalse(t.contains(MomentsLogic.NO_BODY_TEXT))
+
+        // 文字里夹链接：有空格 ⇒ 不是纯链接，原样保留
+        val mixed = "\u0000看这个 http://a.b/c 很好\u0001".toByteArray(Charsets.UTF_8)
+        assertEquals("看这个 http://a.b/c 很好", MomentsLogic.bodyForExport(mixed))
+    }
+
+    /**
+     * ⑧c 没有媒体的纯链接**不能**被换成 `(无文字)`（否则用户存的链接就没了）。
+     *
+     * `ftp://` 是一个「像链接但 extractUrls 抽不到」的稳定样本（extractUrls 只认 http(s)）。
+     */
+    @Test
+    fun bodyForExportKeepsLinkWithoutMedia() {
+        val ftp = "ftp://example.com/a".toByteArray(Charsets.UTF_8)
+        assertEquals("ftp://example.com/a", MomentsLogic.bodyForExport(ftp))
+        // 空内容仍然是空串（renderText 走「正文未能解析」分支）
+        assertEquals("", MomentsLogic.bodyForExport(null))
+        assertEquals("", MomentsLogic.bodyForExport(byteArrayOf(0x00)))
+    }
+
+    /**
+     * ⑧d 判据必须是「微信 CDN 域名」，不能是「这条有媒体」。
+     *
+     * 反例来自真机数据：纯图动态的正文段就是一条 `shmmsns.qpic.cn` 链接，
+     * 而它同时也会被 `extractUrls` 抽到 ⇒「有媒体」这个条件恒真，判据失效。
+     */
+    @Test
+    fun bodyForExportUsesWechatCdnHostNotMediaPresence() {
+        fun blob(s: String) = ("\u0000" + s + "\u0001").toByteArray(Charsets.UTF_8)
+
+        assertEquals(
+            MomentsLogic.NO_BODY_TEXT,
+            MomentsLogic.bodyForExport(blob("http://shmmsns.qpic.cn/mmsns/abc/0")),
+        )
+        assertEquals(
+            MomentsLogic.NO_BODY_TEXT,
+            MomentsLogic.bodyForExport(blob("http://wxapp.tc.qq.com/251/20302/stodownload?enc=x")),
+        )
+        // 公众号文章不是媒体 CDN：用户存的链接必须留着，别顺手吃掉
+        assertEquals(
+            "https://mp.weixin.qq.com/s/abcdef",
+            MomentsLogic.bodyForExport(blob("https://mp.weixin.qq.com/s/abcdef")),
+        )
+    }
+
+    /**
+     * ⑧e 整串匹配，不能「含 :// 且无空格」就算。
+     *
+     * `看http://shmmsns.qpic.cn/x` 一个空格都没有，但只要前面还有一个字，
+     * 那就不是「整段只是链接」—— 整段替换会把用户写的「看」吃掉。
+     */
+    @Test
+    fun bodyForExportKeepsTextGluedToLink() {
+        fun blob(s: String) = ("\u0000" + s + "\u0001").toByteArray(Charsets.UTF_8)
+
+        // 文字粘着链接：R100 起是「留文字、剥链接」。
+        // ⛔ 仍然不许整段换成 (无文字) —— 那是把「看」一起吃掉（R99 复核 P1 的原意），
+        //   两个要求的交集是「链接不要、文字要」。
+        assertEquals("看", MomentsLogic.bodyForExport(blob("看http://shmmsns.qpic.cn/x")))
+        // host 必须精确后缀命中：notqpic.cn 不是 qpic.cn ⇒ 不是媒体地址，原样保留
+        assertEquals("http://notqpic.cn/x", MomentsLogic.bodyForExport(blob("http://notqpic.cn/x")))
+    }
+
+    /**
+     * ⑨ `create = false`（图片/视频回填、探针）**只定位、不落盘**。
+     *
+     * 这几个调用点原来是纯字符串拼接；若也 mkdirs，会给从没导出过的好友造一堆空文件夹，
+     * 根目录被空壳灌满（R99 复核 P0-1，反馈用户恰恰开着图/视频导出，必现）。
+     */
+    @Test
+    fun accountDirWithoutCreateDoesNotTouchDisk() {
+        val root = tmp.newFolder("nocreate")
+        MomentsLogic.clearAccountDirCache()
+
+        val d = MomentsLogic.accountDir(root, "张三", "wxid_new", create = false)
+
+        assertEquals("张三(wxid_new)", d.name)
+        assertFalse("create=false 不能建目录", d.exists())
+        assertTrue("根目录下不该多出任何东西", root.listFiles().orEmpty().isEmpty())
+    }
+
+    /** ⑩ `create = false` 也要照常归并**已存在**的分裂目录（合并只动已有目录） */
+    @Test
+    fun accountDirWithoutCreateStillMergesExisting() {
+        val root = tmp.newFolder("nocreate2")
+        put(root, "李四(wxid_a)", "2026-06-10-0516", "1.txt", "KEEPER")
+        put(root, "张三(wxid_a)", "2026-06-10-0517", "2.txt", "SOURCE")
+        MomentsLogic.clearAccountDirCache()
+
+        val got = MomentsLogic.accountDir(root, "李四", "wxid_a", create = false)
+
+        assertEquals("李四(wxid_a)", got.name)
+        assertEquals("搬过来的文件要在", "SOURCE", File(got, "2026-06-10-0517/2.txt").readText())
+        assertFalse("源目录搬空后要收掉", File(root, "张三(wxid_a)").exists())
+    }
+
+    /**
+     * ⑫ 有备注 ⇒ 目录名要改成「备注(wxid)」；没有备注 ⇒ 昵称怎么变都不改名。
+     *
+     * 真机样本：`nickname=11🐰 / conRemark=菟纸姐姐`，磁盘上是 `11🐰(wxid…)` 和
+     * `菟纸小姐姐🐰(wxid…)` —— 只合并不改名，用户会看到一个自己认不出的文件夹。
+     */
+    @Test
+    fun accountDirRenamesToRemarkButNotToNickname() {
+        val root = tmp.newFolder("remark")
+        put(root, "11🐰(wxid_a)", "2026-11-24-1814", "1.txt", "NEW")
+        put(root, "菟纸小姐姐🐰(wxid_a)", "2026-11-15-2317", "2.txt", "OLD")
+        MomentsLogic.clearAccountDirCache()
+
+        val got = MomentsLogic.accountDir(root, "11🐰", "wxid_a", remark = "菟纸姐姐")
+
+        assertEquals("有备注时目录名必须等于 备注(wxid)", "菟纸姐姐(wxid_a)", got.name)
+        assertTrue(File(got, "2026-11-24-1814/1.txt").isFile)
+        assertTrue("另一份历史内容也要在", File(got, "2026-11-15-2317/2.txt").isFile)
+        assertFalse("旧名目录不能留着", File(root, "11🐰(wxid_a)").exists())
+        assertFalse(File(root, "菟纸小姐姐🐰(wxid_a)").exists())
+
+        // 没有备注（remark=null）⇒ 昵称变了也不改名
+        val root2 = tmp.newFolder("remark2")
+        put(root2, "旧昵称(wxid_b)", "2026-11-24-1814", "1.txt")
+        MomentsLogic.clearAccountDirCache()
+        val got2 = MomentsLogic.accountDir(root2, "新昵称", "wxid_b")
+        assertEquals("没备注时目录名不跟着昵称变", "旧昵称(wxid_b)", got2.name)
+        assertFalse(File(root2, "新昵称(wxid_b)").exists())
+
+        // 备注是空白串/纯非法字符（safeName 清成空）⇒ 等同没备注，也不能改名
+        val root3 = tmp.newFolder("remark3")
+        put(root3, "旧昵称(wxid_c)", "2026-11-24-1814", "1.txt")
+        MomentsLogic.clearAccountDirCache()
+        val got3 = MomentsLogic.accountDir(root3, "新昵称", "wxid_c", remark = "   ")
+        assertEquals("空白备注不算备注", "旧昵称(wxid_c)", got3.name)
+    }
+
+    /**
+     * ⑪ 选主的兜底分支：两个目录名都对不上「当前应有的名字」时，取最近修改的那个。
+     *
+     * 这条以前没有用例（复核 P2），而它决定「往哪个目录写」，选错了以后每次都要白搬一遍。
+     */
+    @Test
+    fun accountDirPicksMostRecentlyModifiedWhenNoNameMatches() {
+        val root = tmp.newFolder("keeper")
+        put(root, "旧名A(wxid_a)", "2026-06-10-0516", "1.txt", "A")
+        put(root, "旧名B(wxid_a)", "2026-06-10-0517", "2.txt", "B")
+        val now = System.currentTimeMillis()
+        // ⚠️ 较新的那个必须是**名字靠后**的：若较新的正好也是名字最小的，
+        // 「按名字升序」这种错实现也能绿，这条用例就白写了（R99 复验 P2 指出）。
+        assertTrue(File(root, "旧名B(wxid_a)").setLastModified(now))
+        assertTrue(File(root, "旧名A(wxid_a)").setLastModified(now - 600_000))
+        MomentsLogic.clearAccountDirCache()
+
+        val got = MomentsLogic.accountDir(root, "新名", "wxid_a")
+
+        assertEquals("最近修改的目录当选（不是名字最小的那个）", "旧名B(wxid_a)", got.name)
+        assertEquals("另一份内容要并进来", "A", File(got, "2026-06-10-0516/1.txt").readText())
+    }
+
+    /** ⑩ 历史 txt 清洗：旧版本写的 `---- 媒体 ----` 段要砍掉，正文一个字不动 */
+    @Test
+    fun stripLinksDropsLegacyMediaSection() {
+        val raw = "snsId=1\n作者=张三(wxid_a)\n时间=2026-11-28 10:00\n" +
+            "类型=1 来源=0 localFlag=0\n---- 正文 ----\n今天天气真好\n" +
+            "---- 媒体 ----\nhttp://shmmsns.qpic.cn/mmsns/abc/0\n"
+        val slim = MomentsLogic.stripLinksInExportedText(raw)
+        assertTrue("正文要留着", slim.contains("今天天气真好"))
+        assertFalse("媒体段要砍掉", slim.contains("---- 媒体 ----"))
+        assertFalse("不许留任何链接", slim.contains("qpic.cn"))
+        // 幂等：洗完再洗必须一字不变，否则每轮导出都会白写一次磁盘
+        assertEquals(slim, MomentsLogic.stripLinksInExportedText(slim))
+    }
+
+    /** ⑩b 旧 txt 的正文段本身就是一条 CDN 链接 ⇒ 换成占位，和现在新写出的格式一致 */
+    @Test
+    fun stripLinksReplacesUrlOnlyLegacyBody() {
+        val url = "http://shmmsns.qpic.cn/mmsns/abc/0"
+        val raw = "snsId=2\n---- 正文 ----\n$url\n---- 媒体 ----\n$url\n"
+        assertEquals(
+            "snsId=2\n---- 正文 ----\n" + MomentsLogic.NO_BODY_TEXT + "\n",
+            MomentsLogic.stripLinksInExportedText(raw),
+        )
+    }
+
+    /** ⑩c 不是模块写的文件（首行不是 `snsId=`）一个字都不许改 —— 手工文件不归我们管 */
+    @Test
+    fun stripLinksLeavesPlainTextUntouched() {
+        val raw = "随手记：https://mp.weixin.qq.com/s/abc\n"
+        assertEquals(raw, MomentsLogic.stripLinksInExportedText(raw))
+        // 关键样本：有正文标记、正文也确实是纯 CDN 链接，但**没有 snsId 头** ⇒ 仍然不许动。
+        // （只写「正文里提到这四个字」那种样本挡不住去掉首行护栏的变异，属等价变异。）
+        val stray = "笔记\n---- 正文 ----\nhttp://shmmsns.qpic.cn/mmsns/abc/0\n"
+        assertEquals(stray, MomentsLogic.stripLinksInExportedText(stray))
+    }
+
+    /** ⑩d 正文是**外链**（公众号文章）时不许当媒体链接吃掉（复核 P2：只测 qpic 挡不住误吃） */
+    @Test
+    fun stripLinksKeepsForeignLinkBody() {
+        val raw = "snsId=5\n---- 正文 ----\nhttps://mp.weixin.qq.com/s/abc\n" +
+            "---- 媒体 ----\nhttp://shmmsns.qpic.cn/mmsns/abc/0\n"
+        val slim = MomentsLogic.stripLinksInExportedText(raw)
+        assertTrue("公众号链接是用户内容，必须留着", slim.contains("https://mp.weixin.qq.com/s/abc"))
+        assertFalse("媒体段照样砍", slim.contains("---- 媒体 ----"))
+    }
+
+    /** ⑩e 段标记必须**行首**才算：正文里写到这串字不能被当成段头把内容切掉（复核 P1） */
+    @Test
+    fun stripLinksIgnoresMarkerInsideBodyLine() {
+        val raw = "snsId=6\n---- 正文 ----\n正文里提到 ---- 媒体 ---- 这四个字\n"
+        assertEquals(raw, MomentsLogic.stripLinksInExportedText(raw))
+    }
+
+    /**
+     * ⑪ 真机主形态：正文里**粘着** CDN 链接（无空格无分隔）。
+     *
+     * 样本逐字来自真机 `-3387741741165899098.txt`：
+     * `拍摄于加州内华达山脉🏔️"lhttp://shmmsns.qpic.cn/mmsns/4bmz…/0(`
+     * —— 既有两套判据都放行（不是纯链接、也不是「文字夹链接」的松散形态），所以用户看到
+     * 「一句话后面拖一长串链接」。这里钉住：文字留下、URL 与 `"l` / `(` 这些结构残留一起清掉。
+     */
+    @Test
+    fun bodyForExportStripsInlineCdnLinkFromRealSample() {
+        val text = "拍摄于加州内华达山脉\uD83C\uDFD4\uFE0F"
+        val blob = (text + "\"lhttp://shmmsns.qpic.cn/mmsns/abc/0(").toByteArray(Charsets.UTF_8)
+        assertEquals(text, MomentsLogic.bodyForExport(blob))
+        assertEquals(text, MomentsLogic.stripInlineMediaUrl(text + "\"lhttp://shmmsns.qpic.cn/mmsns/abc/0("))
+    }
+
+    /** ⑪b 外链不许被剥：用户存的公众号文章链接是内容，不是媒体地址 */    @Test
+    fun bodyForExportKeepsInlineForeignLink() {
+        val s = "看这个https://mp.weixin.qq.com/s/abc"
+        assertEquals(s, MomentsLogic.stripInlineMediaUrl(s))
+        assertEquals(s, MomentsLogic.bodyForExport(s.toByteArray(Charsets.UTF_8)))
+    }
+
+    /**
+     * ⑪d 视频动态（type=15）的固定模板：`微信小视频"` + 微信帮助页链接。
+     *
+     * 真机 4 条样本全是这个形态（`落浔张桂凤` 下 4 个 txt），剥完只剩 `微信小视频`。
+     */
+    @Test
+    fun bodyForExportStripsVideoTemplateLink() {
+        val raw = "微信小视频\"`https://support.weixin.qq.com/cgi-bin/mmsupport-bin/" +
+            "readtemplate?t=page/common_page__upgrade&v=1*"
+        val blob = byteArrayOf(0x00) + raw.toByteArray(Charsets.UTF_8) + byteArrayOf(0x01)
+        assertEquals("微信小视频", MomentsLogic.bodyForExport(blob))
+    }
+
+    /** ⑪c 历史 txt 里的粘连链接也要被洗掉（否则用户翻旧文件仍看到链接） */
+    @Test
+    fun stripLinksCleansInlineCdnLinkInLegacyBody() {
+        val text = "拍摄于加州内华达山脉\uD83C\uDFD4\uFE0F"
+        val raw = "snsId=-3387741741165899098\n作者=11🐰(wxid_a)\n时间=2026-11-20 19:09\n" +
+            "类型=1 来源=10 localFlag=2\n---- 正文 ----\n" +
+            "$text\"lhttp://shmmsns.qpic.cn/mmsns/abc/0(\n"
+        val slim = MomentsLogic.stripLinksInExportedText(raw)
+        assertTrue("正文要留下", slim.contains(text))
+        assertFalse("链接必须没了", slim.contains("qpic.cn"))
+        assertFalse("protobuf 残留也清掉", slim.contains("\"l"))
+    }
+
+    /**
+     * ⑫ 目录整理用的反解：`昵称(wxid)` 取**最后一对**括号，纯 wxid 用它自己。
+     *
+     * ⛔ 括号里是汉字（`张(三)`）一律认不出 —— 否则 `李(三)` 会被并成同一个人（串台比重名难发现）。
+     */
+    @Test
+    fun wxidFromDirNameTakesLastBracketPair() {
+        assertEquals("wxid_a", MomentsLogic.wxidFromDirName("张三(wxid_a)"))
+        assertEquals("wxid_a", MomentsLogic.wxidFromDirName("张(三)(wxid_a)"))
+        assertEquals("wxid_b", MomentsLogic.wxidFromDirName("wxid_b"))
+        assertEquals("abc-123", MomentsLogic.wxidFromDirName("张三(abc-123)"))
+
+        assertNull("括号里是汉字 ⇒ 认不出", MomentsLogic.wxidFromDirName("张(三)"))
+        assertNull("纯数字不是账号（否则 A(2024)/B(2024) 会被并成同一人）", MomentsLogic.wxidFromDirName("A(2024)"))
+        assertNull("纯中文目录 ⇒ 认不出", MomentsLogic.wxidFromDirName("李四"))
+        assertNull("unknown 不参与整理", MomentsLogic.wxidFromDirName("unknown"))
+        assertNull("未知用户目录不参与整理", MomentsLogic.wxidFromDirName("未知用户(unknown)"))
+        assertNull(MomentsLogic.wxidFromDirName(""))
     }
 }

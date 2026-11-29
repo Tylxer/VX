@@ -2,6 +2,7 @@ package com.lx.wxgroup.feature
 
 import android.app.AlertDialog
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.view.View
@@ -11,9 +12,11 @@ import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.MediaController
 import android.widget.ScrollView
 import android.widget.VideoView
+import com.lx.wxgroup.ui.Panel
 import com.lx.wxgroup.ui.PanelPage
 import com.lx.wxgroup.ui.Rows
 import com.lx.wxgroup.ui.UiKit
@@ -30,7 +33,13 @@ import java.util.Locale
  *
  * 拆两层的原因：
  * - [MomentsExportBrowser] 只吃 `java.io.File`，不 import 任何 Android 类 ⇒ 可 JVM 单测；
- * - [MomentsExportPreviewPage] 只负责画 UI + 解码缩略图 + 播放视频。
+ * - 三张页面（成员 / 日期 / 动态）只负责画 UI + 解码缩略图 + 播放视频。
+ *
+ * 导航结构（R97 用户要求改成「文件夹」式，而不是一页平铺展开）：
+ * ```
+ * 成员文件夹  →  日期文件夹  →  当天动态列表  →  详情弹窗（图/视频）
+ * ```
+ * 三级各自是独立的 [PanelPage]，由 [Panel] 的页面栈承载返回。
  */
 object MomentsExportBrowser {
 
@@ -50,6 +59,13 @@ object MomentsExportBrowser {
         val snsId: Long,
         val userDir: String,
         val dayDir: String,
+        /**
+         * 账户键，由 [accountKeyOf] 从 [userDir] 反解。
+         *
+         * 好友改昵称后历史导出会留下 `张三(wxid_a)` 与 `张三改名(wxid_a)` 两个目录，
+         * 它们是**同一个人**；按 [userDir] 分组会并排显示成两个人，所以分组只认这个键。
+         */
+        val accountKey: String,
         val text: String,
         val images: List<File>,
         val videos: List<File> = emptyList(),
@@ -81,14 +97,63 @@ object MomentsExportBrowser {
 
     /** 按成员聚合后的一组：成员外层、时间内层（需求：「按成员/时间分类显示」） */
     data class UserGroup(
+        /**
+         * 组内**最新**那条动态所在的目录名（好友改过昵称时就是新昵称那个目录）。
+         * 同一个 accountKey 可能对应多个目录，但对外只暴露这一个，保证行标题/日志确定。
+         */
         val userDir: String,
         val displayUser: String,
         /** 已按 dayDir 倒序（同一天内按 snsId 倒序）排列 */
         val moments: List<Moment>,
     ) {
-        val dayCount: Int get() = moments.map { it.dayDir }.distinct().size
+        val dayCount: Int by lazy { MomentsExportBrowser.dayGroups(moments).size }
         val latestDay: String get() = moments.firstOrNull()?.dayDir.orEmpty()
         val videoCount: Int get() = moments.sumOf { it.videos.size }
+        val imageCount: Int get() = moments.sumOf { it.images.size }
+    }
+
+    /**
+     * 日期文件夹：某成员在某个 `yyyy-MM-dd-HHmm` 目录下的全部动态。
+     *
+     * 对应磁盘上真实存在的那一级目录（一个导出批次），所以「日期文件夹」不是 UI 虚构层，
+     * 点进去看到的就是这个目录里的 txt + 图片 + 视频。
+     */
+    data class DayFolder(
+        val dayDir: String,
+        /** 同一目录内按 snsId 倒序 */
+        val moments: List<Moment>,
+    ) {
+        val count: Int get() = moments.size
+        val imageCount: Int get() = moments.sumOf { it.images.size }
+        val videoCount: Int get() = moments.sumOf { it.videos.size }
+    }
+
+    /** 像账号 id 的括号内容才配当账户键（见 [accountKeyOf] 的注释） */
+    private val ACCOUNT_ID = Regex("""[A-Za-z0-9_-]{3,64}""")
+
+    /**
+     * 把「同一好友的不同目录」映射到同一个键：`张三(wxid_a)` 与 `张三改名(wxid_a)` ⇒ 都是 `wxid_a`。
+     *
+     * 规则（按顺序）：
+     * 1. **最后一对**括号里的内容（昵称本身可能带括号，`张(三)(wxid_a)` 必须取 `wxid_a`，不能取 `三`）；
+     * 2. 目录名本身没有括号、就是个 `wxid_xxx`（早期版本没拿到昵称）⇒ 用它自己，于是和 `某人(wxid_xxx)` 天然同键；
+     * 3. 反解不到（`unknown` / 纯昵称目录 / 无括号且不像 wxid）⇒ **用目录名自身**。
+     *
+     * ⛔ 第 3 条只能是「各自为键」，不能落到一个公共的占位键：不认识的目录互相合并 =
+     * `李四` 和 `手写目录` 的动态被并到一个人名下（比重复显示更糟，等于数据串台）。
+     * ⛔ 括号内容必须是 ASCII 账号形状（[ACCOUNT_ID]）才算 wxid：昵称本身以括号结尾而 wxid 缺失时
+     * 目录会是 `张(三)`，把里面的「三」当键会让 `李(三)` 也并进来。
+     */
+    fun accountKeyOf(userDir: String): String {
+        if (userDir.endsWith(")")) {
+            val i = userDir.lastIndexOf('(')
+            if (i >= 0) {
+                val inner = userDir.substring(i + 1, userDir.length - 1)
+                if (ACCOUNT_ID.matches(inner)) return inner
+            }
+        }
+        // 只剩 wxid（无括号）与「认不出来」两种情况，键都是目录名自身
+        return userDir
     }
 
     /** 扫描导出根目录；目录不存在/不可读返回 exists=false，不抛异常 */
@@ -102,6 +167,8 @@ object MomentsExportBrowser {
         var videoCount = 0
         val users = root.listFiles().orEmpty().filter { it.isDirectory }.sortedByDescending { it.name }
         for (u in users) {
+            // 每个目录算一次即可（同一目录里成百上千条动态，不必逐条重算）
+            val accountKey = accountKeyOf(u.name)
             val days = u.listFiles().orEmpty().filter { it.isDirectory }.sortedByDescending { it.name }
             for (d in days) {
                 val files = d.listFiles().orEmpty().filter { it.isFile }
@@ -120,7 +187,15 @@ object MomentsExportBrowser {
                     val vids = matchMedia(vidFiles, "vid_${id}_")
                     imageCount += imgs.size
                     videoCount += vids.size
-                    moments += Moment(id, u.name, d.name, bodyOf(readText(f)), imgs, vids)
+                    moments += Moment(
+                        snsId = id,
+                        userDir = u.name,
+                        dayDir = d.name,
+                        accountKey = accountKey,
+                        text = bodyOf(readText(f)),
+                        images = imgs,
+                        videos = vids,
+                    )
                 }
             }
         }
@@ -141,17 +216,28 @@ object MomentsExportBrowser {
             seq.isNotEmpty() && seq.all { it.isDigit() }
         }.sortedBy { it.name }
 
-    /** 成员外层、时间内层聚合；成员按最新动态倒序，组内按日期倒序 */
+    /**
+     * 成员外层、时间内层聚合；成员按最新动态倒序，组内按日期倒序。
+     *
+     * ⛔ 分组键是 [Moment.accountKey] 而不是 [Moment.userDir]：好友改昵称后磁盘上会同时存在
+     * `张三(wxid_a)` 和 `张三改名(wxid_a)`，按目录名分组会把同一个人显示成两行（用户看着像重复/丢数据）。
+     * 目录名只在组里挑一条做展示（最新那条），`UserGroup.userDir` 的语义见其注释。
+     */
     fun groupByUser(moments: List<Moment>): List<UserGroup> {
-        val groups = moments.groupBy { it.userDir }
-            .map { (dir, list) ->
+        val groups = moments.groupBy { it.accountKey }
+            .map { (_, list) ->
+                // 第三个排序键只是为了完全确定（同一天同一 snsId 的两个目录不会随输入顺序抖动）
                 val sorted = list.sortedWith(
-                    compareByDescending<Moment> { it.dayDir }.thenByDescending { it.snsId }
+                    compareByDescending<Moment> { it.dayDir }
+                        .thenByDescending { it.snsId }
+                        .thenBy { it.userDir }
                 )
-                UserGroup(dir, sorted.first().displayUser, sorted)
+                val head = sorted.first()
+                UserGroup(head.userDir, head.displayUser, sorted)
             }
         // 同昵称不同 wxid：两个「张三」并排列出来会被当成同一个人（与「按成员分组」的本意相反），
         // 只有真撞名时才退回带 wxid 的写法，正常情况下仍然是干净昵称。
+        // （按 accountKey 分组后，同一个人只会有一个组 ⇒ 这里计数不会把改名目录算成撞名。）
         val clash = groups.groupingBy { it.displayUser }.eachCount()
         return groups
             .map { g ->
@@ -160,6 +246,64 @@ object MomentsExportBrowser {
                 } else g
             }
             .sortedWith(compareByDescending<UserGroup> { it.latestDay }.thenBy { it.displayUser })
+    }
+
+    /**
+     * 把**同一个成员（同一个 [Moment.accountKey]）**的动态切成日期文件夹，日期倒序（最新在前），
+     * 同目录内 snsId 倒序。
+     *
+     * ⚠️ 入参必须是单个 accountKey 的 moments（[UserGroup.moments]）。传混了多个成员的列表也能跑，
+     * 但会把不同人同一天同一个 `dayDir` 合并成一个文件夹 —— 那是错的，调用方别这么传。
+     *
+     * 顺带的好处：同一好友改名前后两个目录里若有**同名** `dayDir`，在这里天然并成一个日期文件夹，
+     * 点进去看到的是这两天合并后的全部动态。这是期望行为，不要为此加「按目录拆分」。
+     *
+     * `dayDir` 形如 `2026-10-24-2212`，定长且高位在前 ⇒ 字典序倒排 == 时间倒序，
+     * 不解析日期（解析错了反而更难查）。
+     */
+    fun dayGroups(moments: List<Moment>): List<DayFolder> =
+        moments.groupBy { it.dayDir }
+            .map { (day, list) -> DayFolder(day, list.sortedByDescending { it.snsId }) }
+            .sortedByDescending { it.dayDir }
+
+    /** 媒体计数的统一措辞（列表摘要 / 文件夹副标题共用，避免两处写法漂移） */
+    fun mediaText(images: Int, videos: Int): String = when {
+        images == 0 && videos == 0 -> "无图"
+        videos == 0 -> "$images 张图"
+        images == 0 -> "$videos 个视频"
+        else -> "$images 张图 · $videos 个视频"
+    }
+
+    /**
+     * 成员文件夹的副标题。
+     *
+     * ⚠️ [Rows.link] 的副标题是**单行 + 尾部省略**（13sp），一屏约 22~26 个汉字。
+     * 这里刻意压短：日期只留 `MM-dd HH:mm`（年份在同名日期文件夹页里能看到），
+     * 写全 `2026-10-24 22:12` 会把「N 天 · N 条」挤掉，用户最想先看的是这两个数。
+     */
+    fun userFolderSubtitle(g: UserGroup): String {
+        val parts = ArrayList<String>(4)
+        parts += "${g.dayCount} 天"
+        parts += "${g.moments.size} 条"
+        if (g.videoCount > 0) parts += "${g.videoCount} 视频"
+        val latest = shortDay(g.latestDay)
+        if (latest.isNotEmpty()) parts += latest
+        return parts.joinToString(" · ")
+    }
+
+    /** 日期文件夹的副标题：条数 + 图文计数 */
+    fun dayFolderSubtitle(d: DayFolder): String =
+        "${d.count} 条动态 · ${mediaText(d.imageCount, d.videoCount)}"
+
+    /** `2026-10-24-2212` → `10-24 22:12`（去掉年份，只给副标题省宽度）；非法格式原样返回 */
+    fun shortDay(dayDir: String): String {
+        val full = prettyDay(dayDir)
+        // prettyDay 认不出来就原样返回，此时不猜、不截，免得把 `2026-10-24` 切成 `-10-24`。
+        // full[10]==' ' 是「确实是 yyyy-MM-dd HH:mm」的形状校验：只有 4/7 两位是 '-' 时，
+        // `2026-10-24-abcdx`（长度也 16）会被误切。
+        return if (full.length == 16 && full[4] == '-' && full[7] == '-' && full[10] == ' ') {
+            full.substring(5)
+        } else full
     }
 
     /** `2026-10-24-2212` → `2026-10-24 22:12`；格式不符原样返回（不猜、不乱切） */
@@ -171,7 +315,7 @@ object MomentsExportBrowser {
         return "$date ${hm.substring(0, 2)}:${hm.substring(2)}"
     }
 
-    /** 列表行标题（已按成员/时间分组，昵称与日期都在分组标题上，行内只留正文首句） */
+    /** 列表行标题（日期与昵称都在上层文件夹标题上，行内只留正文首句） */
     fun lineTitleOf(m: Moment): String {
         val head = m.text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
         return head.ifBlank { "（这条动态没有文字）" }
@@ -188,12 +332,7 @@ object MomentsExportBrowser {
 
     /** 列表副标题：媒体计数 + 正文摘要 */
     fun summaryOf(m: Moment): String {
-        val counts = when {
-            m.images.isEmpty() && m.videos.isEmpty() -> "无图"
-            m.images.isEmpty() -> "${m.videos.size} 个视频"
-            m.videos.isEmpty() -> "${m.images.size} 张图"
-            else -> "${m.images.size} 张图 · ${m.videos.size} 个视频"
-        }
+        val counts = mediaText(m.images.size, m.videos.size)
         val body = m.text.replace(Regex("\\s+"), " ").trim()
         // 纯图片/视频动态的「正文」段真实内容是一条 CDN URL（导出侧原样保留），
         // 直接摊出来是一长串 qpic.cn 链接，对用户零信息量 ⇒ 有媒体时不再当摘要显示。
@@ -206,9 +345,35 @@ object MomentsExportBrowser {
         return if (brief.isEmpty()) counts else "$counts · $brief"
     }
 
-    /** 整段正文只是一个链接（没有空格的自然语言）⇒ 不是给人看的文字 */
-    fun looksLikeUrlOnly(body: String): Boolean =
-        body.contains("://") && !body.contains(' ') && !body.contains('\n')
+    /**
+     * 整段正文只是一个链接（没有空格的自然语言）⇒ 不是给人看的文字。
+     *
+     * ⚠️ 委托 [MomentsLogic.looksLikeUrlOnly]：导出侧拿它决定 txt 里写不写正文、
+     * 预览侧拿它决定摘要显不显示链接 —— 必须是同一个判据。两处各写一遍必然漂移
+     * （改了一处忘另一处 ⇒ 导出把正文吃掉了，预览还照样摊一串 qpic.cn）。
+     */
+    fun looksLikeUrlOnly(body: String): Boolean = MomentsLogic.looksLikeUrlOnly(body)
+
+    /**
+     * 三级列表行的副标题。
+     *
+     * ⛔ 不能再复用 [summaryOf]：那一版是「计数 + 正文前 60 字」，而三级页的**行标题就是正文首句**，
+     * 一句话在同一行里出现两遍（标题 + 副标题），看起来像渲染出错。
+     * 这里只在正文还有**后续行**时才补充摘要；单行正文就只给媒体计数。
+     */
+    fun lineSummary(m: Moment): String {
+        val counts = mediaText(m.images.size, m.videos.size)
+        val rest = m.text.lineSequence()
+            .drop(1)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+        if (rest.isEmpty()) return counts
+        // 纯图/视频动态的「正文」是一条 CDN URL，摊出来对用户零信息量（同 summaryOf 的理由）
+        if (looksLikeUrlOnly(rest) && (m.images.isNotEmpty() || m.videos.isNotEmpty())) return counts
+        val brief = if (rest.length <= 50) rest else rest.substring(0, 50) + "…"
+        return "$counts · $brief"
+    }
 
     private const val BODY_MARK = "---- 正文 ----"
 
@@ -225,7 +390,10 @@ object MomentsExportBrowser {
         if (i < 0) return raw.trim()
         val rest = raw.substring(i + BODY_MARK.length)
         val media = rest.indexOf("---- 媒体 ----")
-        return (if (media >= 0) rest.substring(0, media) else rest).trim()
+        val body = (if (media >= 0) rest.substring(0, media) else rest).trim()
+        // 导出侧对「纯图/纯视频 + 正文就是一个链接」写的是占位符（[MomentsLogic.NO_BODY_TEXT]），
+        // 那不是用户写的字 ⇒ 当空处理，列表才会落到「（这条动态没有文字）」而不是多显示一行 "(无文字)"。
+        return if (body == MomentsLogic.NO_BODY_TEXT) "" else body
     }
 
     private fun extOf(name: String): String =
@@ -247,131 +415,62 @@ object MomentsExportBrowser {
     }.getOrDefault("")
 }
 
-/** 已导出内容预览页：从 Panel 栈 push 进来，返回回到朋友圈设置页 */
-class MomentsExportPreviewPage(
-    private val overridePath: String? = null,
-) : PanelPage {
+/**
+ * 建一个纯列表页。
+ *
+ * 抽出来的唯一原因：三级页面都要挂 [ListView]，而行 View 的 LayoutParams 必须在这里统一换掉。
+ * ⛔ [Rows.link] 自带 `LinearLayout.LayoutParams`，而 `AbsListView.setupChild` 会
+ * **无条件强转** `AbsListView.LayoutParams` ⇒ 每漏一处真机必 ClassCastException 闪退。
+ * 放在一处写死，加页面时就不可能忘。
+ *
+ * ⚠️ 不复用 convertView：每行都是现建的小 View，本模块列表最大也就几百条，
+ * 复用要额外维护「行类型 → 绑定函数」映射，收益不抵成本。
+ */
+private fun <T : Any> rowsList(ctx: Context, rows: List<T>, bind: (T) -> View): ListView {
+    val list = UiKit.listView(ctx, 0.52f)
+    list.adapter = object : BaseAdapter() {
+        override fun getCount(): Int = rows.size
+        override fun getItem(position: Int): Any = rows[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val v = bind(rows[position])
+            v.layoutParams = AbsListView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            // ⛔ 手势拦截必须挂在**行**上，不能挂在 ListView 上（R98 复验实测推翻第一版写法）。
+            //
+            // 本页每行都是 Rows.link ⇒ 行根 View 自己 setOnClickListener 过，**它就是触摸目标**。
+            // AOSP `ViewGroup.dispatchTouchEvent` 只有在 `mFirstTouchTarget == null`（没有子 View 消费）
+            // 时才会把事件派给容器自己，而 `OnTouchListener` 只在 `View.dispatchTouchEvent` 里被调用 ⇒
+            // 挂在 ListView 上的 `setOnTouchListener` 对「手指落在行上」一次都不会执行，
+            // 外层 Panel 的 ScrollView 照样在超过 touchSlop 时抢走竖向滑动，列表只挪自己那点余量。
+            // （PickerPage / GroupManagerPage 的行根不可点、ListView 才是触摸目标，所以那边挂 ListView 有效；
+            //   本页照抄会得到一个永不被回调的死监听器。）
+            //
+            // 返回 false ⇒ 不消费事件，行自己的 onTouchEvent/performClick 照常派发，点击不受影响。
+            v.setOnTouchListener { vv, _ ->
+                vv.parent?.requestDisallowInterceptTouchEvent(true)
+                false
+            }
+            return v
+        }
+    }
+    return list
+}
 
-    override val title = "已导出预览"
+/**
+ * 一条动态的详情 UI：缩略图 → 大图 → 视频播放。
+ *
+ * 三级页面里只有最后一级会用到，但详情弹窗、播放器互斥状态都是重资源，
+ * 不能随页面重建而丢（否则连点两个视频会有两段音轨同时出声）⇒ 放 object 里做单例持有。
+ */
+internal object MomentsPreviewUi {
 
     /** 当前正在播放的弹窗。同一时刻只允许一个 MediaPlayer 出声，否则两段音轨叠在一起 */
     private var playingDialog: AlertDialog? = null
 
-    /** 扁平化后的列表行：成员标题 / 日期小节 / 动态条目 */
-    private sealed class RowItem {
-        data class Member(val group: MomentsExportBrowser.UserGroup) : RowItem()
-        data class Day(val dayDir: String, val count: Int) : RowItem()
-        data class Item(val m: MomentsExportBrowser.Moment) : RowItem()
-    }
-
-    override fun build(ctx: Context): View {
-        val path = overridePath?.takeIf { it.isNotBlank() }
-            ?: com.lx.wxgroup.data.Kv.getString(com.lx.wxgroup.data.Keys.MOMENTS_EXPORT_PATH)
-        val result = MomentsExportBrowser.scan(path)
-        val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-
-        root.addView(Rows.note(ctx, "导出目录：$path"))
-        if (!result.exists) {
-            root.addView(Rows.note(ctx, "目录不存在或不可读，先导出一次或改一下路径。"))
-            return root
-        }
-        if (result.moments.isEmpty()) {
-            root.addView(
-                Rows.note(
-                    ctx,
-                    "还没扫到已导出的动态。" +
-                        if (result.skipped > 0) "（跳过 ${result.skipped} 个无法识别的 txt）" else "",
-                )
-            )
-            root.addView(Rows.note(ctx, "目录结构应为：昵称(wxid)/yyyy-MM-dd-HHmm/<动态>.txt + 图片 + 视频"))
-            return root
-        }
-
-        val groups = MomentsExportBrowser.groupByUser(result.moments)
-        root.addView(
-            Rows.note(
-                ctx,
-                "${result.moments.size} 条动态 · ${groups.size} 位好友 · " +
-                    "${result.imageCount} 张图 · ${result.videoCount} 个视频" +
-                    if (result.skipped > 0) " · 跳过 ${result.skipped} 个 txt" else "",
-            )
-        )
-
-        // 折叠状态：按 userDir 记；点成员标题切换后重建行列表
-        val collapsed = HashSet<String>()
-        val rows = ArrayList<RowItem>()
-
-        fun rebuild() {
-            rows.clear()
-            for (g in groups) {
-                rows.add(RowItem.Member(g))
-                if (g.userDir in collapsed) continue
-                var i = 0
-                while (i < g.moments.size) {
-                    val day = g.moments[i].dayDir
-                    var j = i
-                    while (j < g.moments.size && g.moments[j].dayDir == day) j++
-                    rows.add(RowItem.Day(day, j - i))
-                    for (k in i until j) rows.add(RowItem.Item(g.moments[k]))
-                    i = j
-                }
-            }
-        }
-        rebuild()
-
-        val list = UiKit.listView(ctx, 0.52f)
-        list.adapter = object : BaseAdapter() {
-            override fun getCount(): Int = rows.size
-            override fun getItem(position: Int): Any = rows[position]
-            override fun getItemId(position: Int): Long = position.toLong()
-            override fun getViewTypeCount(): Int = 3
-            override fun getItemViewType(position: Int): Int = when (rows[position]) {
-                is RowItem.Member -> 0
-                is RowItem.Day -> 1
-                is RowItem.Item -> 2
-            }
-
-            // 日期小节是纯标题，点了不该有选中反馈
-            override fun isEnabled(position: Int): Boolean = rows[position] !is RowItem.Day
-
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-                val v = when (val r = rows[position]) {
-                    is RowItem.Member -> {
-                        val g = r.group
-                        val mark = if (g.userDir in collapsed) "▸" else "▾"
-                        val sub = "${g.dayCount} 天 · ${g.moments.size} 条 · 最新 " +
-                            MomentsExportBrowser.prettyDay(g.latestDay) +
-                            if (g.videoCount > 0) " · ${g.videoCount} 个视频" else ""
-                        Rows.link(ctx, "$mark ${g.displayUser}", sub) {
-                            if (!collapsed.remove(g.userDir)) collapsed.add(g.userDir)
-                            rebuild()
-                            notifyDataSetChanged()
-                        }
-                    }
-                    is RowItem.Day -> Rows.section(
-                        ctx,
-                        "  ${MomentsExportBrowser.prettyDay(r.dayDir)} · ${r.count} 条",
-                    )
-                    is RowItem.Item -> Rows.link(
-                        ctx,
-                        MomentsExportBrowser.lineTitleOf(r.m),
-                        MomentsExportBrowser.summaryOf(r.m),
-                    ) { showDetail(ctx, r.m) }
-                }
-                // ⛔ Rows.link 自带 LinearLayout.LayoutParams，而 AbsListView.setupChild 会
-                // **无条件强转** AbsListView.LayoutParams ⇒ 不换掉真机必 ClassCastException 闪退。
-                v.layoutParams = AbsListView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                )
-                return v
-            }
-        }
-        root.addView(list)
-        return root
-    }
-
-    private fun showDetail(ctx: Context, m: MomentsExportBrowser.Moment) {
+    fun showDetail(ctx: Context, m: MomentsExportBrowser.Moment) {
         val pad = UiKit.dp(ctx, 16)
         val box = ScrollView(ctx).apply { setPadding(pad, pad, pad, pad) }
         val inner = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -423,7 +522,7 @@ class MomentsExportPreviewPage(
     }
 
     /** 点缩略图看大图：解码上限放大到 1600px，仍走 inSampleSize 防 OOM */
-    private fun showBigImage(ctx: Context, f: File) {
+    fun showBigImage(ctx: Context, f: File) {
         val bmp = runCatching { decodeThumb(f, 1600) }.getOrNull()
         if (bmp == null) {
             UiKit.toast(ctx, "这张图无法解码：${f.name}")
@@ -449,7 +548,7 @@ class MomentsExportPreviewPage(
      * FileUriExposedException，绕它得配 FileProvider。`VideoView.setVideoPath(path)`
      * 直接按文件路径读，不经过 Uri 暴露检查，最省事也最稳。
      */
-    private fun playVideo(ctx: Context, f: File) {
+    fun playVideo(ctx: Context, f: File) {
         // 再点别的视频：先把上一个关掉（它的 dismiss 里会 stopPlayback 释放）
         playingDialog?.let { runCatching { it.dismiss() } }
         val vv = VideoView(ctx).apply {
@@ -497,7 +596,7 @@ class MomentsExportPreviewPage(
         LogX.i("MOMENTSPREVIEW play file=${f.name} size=${f.length()}")
     }
 
-    private fun sizeText(f: File): String {
+    fun sizeText(f: File): String {
         val n = runCatching { f.length() }.getOrDefault(0L)
         return when {
             n >= 1024L * 1024 -> String.format(Locale.US, "%.1f MB", n / 1048576.0)
@@ -507,7 +606,7 @@ class MomentsExportPreviewPage(
     }
 
     /** 按 inSampleSize 缩略解码，避免把 1~1.5MB 大图整张读进内存 */
-    private fun decodeThumb(file: File, maxPx: Int): android.graphics.Bitmap? {
+    fun decodeThumb(file: File, maxPx: Int): Bitmap? {
         val opt = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, opt)
         if (opt.outWidth <= 0 || opt.outHeight <= 0) return null
@@ -517,5 +616,190 @@ class MomentsExportPreviewPage(
             file.path,
             BitmapFactory.Options().apply { inSampleSize = sample }
         )
+    }
+}
+
+/**
+ * 连点防抖。
+ *
+ * `Panel.push` 没有「同一页去了就不再加一层」的判断，连点两下就压两层同样的页面，返回要按两次。
+ * 列表行是最容易连点的位置（尤其点完没立刻出页面时用户会再点一次）。
+ *
+ * ⚠️ 不能用「已跳转过」的布尔量：页面实例活在 Panel 栈里，从下级返回后它不会复位，
+ * 再点就永远没反应了。按时间窗判就没有这个复位问题。
+ */
+private class NavGate {
+    private var lastAt = 0L
+
+    fun allow(): Boolean {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastAt < 600L) return false
+        lastAt = now
+        return true
+    }
+}
+
+/**
+ * 第一级：成员文件夹列表。从朋友圈设置页「预览已导出内容」push 进来。
+ *
+ * 每个成员行就是一个文件夹，点进去是该成员的日期文件夹（[MomentsDayFoldersPage]）。
+ */
+class MomentsExportPreviewPage(
+    private val overridePath: String? = null,
+) : PanelPage {
+
+    override val title = "已导出预览"
+
+    private val navGate = NavGate()
+
+    /**
+     * 扫描结果缓存（按路径比对）。
+     *
+     * 页面对象活在 Panel 栈里：从日期文件夹页退回来时 `render()` 会重建 View、再走一遍 build()，
+     * 不缓存就会每次返回都在主线程 `listFiles` 重扫整个导出目录 —— 上千条动态时会卡一下。
+     * 只读预览，导出期间新增的内容靠「退出重进」看到，这个取舍可以接受。
+     */
+    private var cachedPath: String? = null
+    private var cached: MomentsExportBrowser.ScanResult? = null
+
+    override fun build(ctx: Context): View {
+        val path = overridePath?.takeIf { it.isNotBlank() }
+            ?: com.lx.wxgroup.data.Kv.getString(com.lx.wxgroup.data.Keys.MOMENTS_EXPORT_PATH)
+        val result = cached?.takeIf { cachedPath == path }
+            ?: MomentsExportBrowser.scan(path).also { cachedPath = path; cached = it }
+        val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+
+        root.addView(Rows.note(ctx, "导出目录：$path"))
+        if (!result.exists) {
+            root.addView(Rows.note(ctx, "目录不存在或不可读，先导出一次或改一下路径。"))
+            return root
+        }
+        if (result.moments.isEmpty()) {
+            root.addView(
+                Rows.note(
+                    ctx,
+                    "还没扫到已导出的动态。" +
+                        if (result.skipped > 0) "（跳过 ${result.skipped} 个无法识别的 txt）" else "",
+                )
+            )
+            root.addView(Rows.note(ctx, "目录结构应为：昵称(wxid)/yyyy-MM-dd-HHmm/<动态>.txt + 图片 + 视频"))
+            return root
+        }
+
+        val groups = MomentsExportBrowser.groupByUser(result.moments)
+        root.addView(
+            Rows.note(
+                ctx,
+                "${groups.size} 位好友 · ${result.moments.size} 条动态 · " +
+                    MomentsExportBrowser.mediaText(result.imageCount, result.videoCount) +
+                    if (result.skipped > 0) " · 跳过 ${result.skipped} 个 txt" else "",
+            )
+        )
+
+        root.addView(
+            rowsList(ctx, groups) { g ->
+                Rows.link(
+                    ctx,
+                    "📁 ${g.displayUser}",
+                    MomentsExportBrowser.userFolderSubtitle(g),
+                ) {
+                    if (navGate.allow()) Panel.push(MomentsDayFoldersPage(g))
+                }
+            }
+        )
+        root.addView(
+            Rows.note(
+                ctx,
+                "本页是打开时的快照：导出中新加的内容要退出重进才可见。" +
+                    "只读，不改、不删导出文件。",
+            )
+        )
+        // dirs 是磁盘上的原始目录数：好友改过昵称时它会大于 users（3 个目录合成 1 个成员），
+        // 真机核对「改名目录有没有被并掉」直接看这两个数即可。
+        LogX.i(
+            "MOMENTSPREVIEW lv1 users=${groups.size} " +
+                "dirs=${result.moments.map { it.userDir }.distinct().size} moments=${result.moments.size}"
+        )
+        return root
+    }
+}
+
+/** 第二级：某成员的日期文件夹列表（磁盘上真实存在的那一级目录） */
+class MomentsDayFoldersPage(
+    private val group: MomentsExportBrowser.UserGroup,
+) : PanelPage {
+
+    override val title: String get() = "📁 ${group.displayUser}"
+
+    private val navGate = NavGate()
+
+    override fun build(ctx: Context): View {
+        val days = MomentsExportBrowser.dayGroups(group.moments)
+        val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        if (days.isEmpty()) {
+            // group 来自 groupByUser，正常不可能为空；真到了这步说明数据在内存里被改过，
+            // 给一句能看懂的话，而不是白屏（也不先报「0 个文件夹」再说一遍，那两句是重复的）
+            root.addView(Rows.note(ctx, "${group.displayUser} 下没有可显示的日期文件夹。"))
+            return root
+        }
+        root.addView(
+            Rows.note(
+                ctx,
+                "${days.size} 个日期文件夹 · ${group.moments.size} 条动态 · " +
+                    MomentsExportBrowser.mediaText(group.imageCount, group.videoCount),
+            )
+        )
+
+        root.addView(
+            rowsList(ctx, days) { d ->
+                Rows.link(
+                    ctx,
+                    "📁 ${MomentsExportBrowser.prettyDay(d.dayDir)}",
+                    MomentsExportBrowser.dayFolderSubtitle(d),
+                ) {
+                    if (navGate.allow()) Panel.push(MomentsDayMomentsPage(group, d))
+                }
+            }
+        )
+        root.addView(Rows.note(ctx, "文件夹名就是导出时的目录名（导出时间），按时间倒序。"))
+        LogX.i("MOMENTSPREVIEW lv2 user=${group.userDir} days=${days.size}")
+        return root
+    }
+}
+
+/** 第三级：某个日期文件夹里的动态列表，点一条看详情（大图 / 播放视频） */
+class MomentsDayMomentsPage(
+    private val group: MomentsExportBrowser.UserGroup,
+    private val day: MomentsExportBrowser.DayFolder,
+) : PanelPage {
+
+    override val title: String get() = MomentsExportBrowser.prettyDay(day.dayDir)
+
+    private val navGate = NavGate()
+
+    override fun build(ctx: Context): View {
+        val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(
+            Rows.note(
+                ctx,
+                "${group.displayUser} · ${day.count} 条动态 · " +
+                    MomentsExportBrowser.mediaText(day.imageCount, day.videoCount),
+            )
+        )
+        root.addView(
+            rowsList(ctx, day.moments) { m ->
+                Rows.link(
+                    ctx,
+                    MomentsExportBrowser.lineTitleOf(m),
+                    // ⛔ 用 lineSummary 不用 summaryOf：行标题已经是正文首句，
+                    // summaryOf 会把同一句话再当摘要显示一遍
+                    MomentsExportBrowser.lineSummary(m),
+                ) {
+                    if (navGate.allow()) MomentsPreviewUi.showDetail(ctx, m)
+                }
+            }
+        )
+        LogX.i("MOMENTSPREVIEW lv3 day=${day.dayDir} count=${day.count}")
+        return root
     }
 }

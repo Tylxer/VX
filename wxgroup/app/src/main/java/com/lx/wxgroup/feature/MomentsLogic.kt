@@ -1,5 +1,6 @@
 package com.lx.wxgroup.feature
 
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -168,6 +169,315 @@ object MomentsLogic {
         millis: Long,
         zone: ZoneId = ZoneId.systemDefault(),
     ): String = join(root, userDir(nick, wxid), dayDir(millis, zone))
+
+    // ------------------------------------------------- 账户目录：按 wxid 锚定 + 历史合并
+    //
+    // ## 要解决的问题
+    // 目录名是 `昵称(wxid)`。好友改昵称后，下一次导出会 mkdirs 出一个**新名字**的目录，
+    // 旧目录原地留着 ⇒ 同一个好友在导出根目录下出现两个文件夹（用户实测反馈）。
+    //
+    // ## 判据（本节唯一一轮定死的口径，改之前先看单测）
+    // 1. **按 wxid 锚定**：root 下只要已有能认出该 wxid 的目录，就复用它 —— **不改名、不新建**，
+    //    即使 displayName 已经变了。这样备注名优先、没备注就用「当时的昵称」，之后不再跟着变。
+    // 2. **两种历史形态都认**：`昵称(wxid)` 与早期版本留下的纯 `wxid`。
+    //    匹配用**精确尾部比对**：`name == wxid || name.endsWith("($wxid)")`。
+    //    ⛔ 不许写 `contains(wxid)`：昵称本身带括号（真机有 `张(三)(wxid_a)`），而且
+    //    `老王(wxid_a2)` 这种**别人的**目录会被 contains 误认成同一个 wxid ⇒ 把别人的图搬走。
+    // 3. **wxid 不可用**（空 / [UNKNOWN_USER]）**不归并、不复用**：不知道是谁，直接把
+    //    `userDir(displayName, null)` 当目录。否则所有「未知用户」会被合并到同一个目录里。
+    // 4. **选主**：多个同 wxid 目录时，优先「目录名 == 当前 userDir(displayName, wxid)」的那个
+    //    （新昵称已经建过目录，说明用户看到的是它）；否则取 `lastModified` 最大的
+    //    （最新那份通常文件最全），再按名字升序兜底，保证跨设备/跨次运行结果确定。
+    // 5. **合并**：非主目录逐个日期子目录 → 逐个文件 `renameTo` 到主目录同名日期子目录。
+    //    **目标已存在 ⇒ 跳过，绝不覆盖**（两份内容可能不同，覆盖就是丢数据）；
+    //    只有源目录确实空了（`listFiles()` 为 null 或空）才删它 —— 有跳过项就留着。
+    // 6. **幂等 + 不抛**：重复调用不再搬任何东西；`renameTo` 失败只记日志、不删目录；
+    //    整个合并 `runCatching` 兜底，导出不能因为整理目录崩掉。
+    // 7. **缓存**：导出主循环每条动态都调一次（几千条），不能每条都 `root.listFiles()`。
+    //    进程内缓存 `root.path + wxid -> 目录名`（只存名字，File 每次重建），
+    //    命中时用一个 `isDirectory` 的 stat 校验目录还在（被用户删了会重新扫描）。
+
+    /** 目录名里日期段的形状（与 [DAY_PATTERN] 一致，用来只搬日期子目录、不碰未知子目录） */
+    private val DAY_NAME_RE = Regex("""\d{4}-\d{2}-\d{2}-\d{4}""")
+
+    /** 合并/扫描的互斥锁：导出在后台线程跑，两个好友并发进来时别互相搬文件 */
+    private val DIR_LOCK = Any()
+
+    /** `root.path + "\u0000" + wxid -> 目录名`。⚠️ 只缓存名字，不缓存 File/可变状态 */
+    private val accountDirCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * 日志出口：默认**反射**调 `com.lx.wxgroup.util.LogX`。
+     *
+     * 为什么不直接 import：本文件顶部约定「零项目内依赖」，直接 import 会把
+     * `android.util.Log` / `XposedBridge` 拖进 JVM 单测的类加载链（LogX 单测下不可用）。
+     * 反射只在真机上找得到类；单测里 `Class.forName` 失败 ⇒ 静默无日志，不影响断言。
+     * 单测也可以注入 [logSink] 直接断言日志内容（幂等用例就是这么验 moved=0 的）。
+     */
+    @Volatile
+    var logSink: ((level: Char, msg: String) -> Unit)? = null
+
+    private val logXClass by lazy {
+        runCatching { Class.forName("com.lx.wxgroup.util.LogX") }.getOrNull()
+    }
+    private val logXInstance by lazy {
+        logXClass?.let { runCatching { it.getField("INSTANCE").get(null) }.getOrNull() }
+    }
+    private val logIMethod by lazy { logMethod("i") }
+    private val logWMethod by lazy { logMethod("w") }
+
+    private fun logMethod(name: String): java.lang.reflect.Method? =
+        logXClass?.let { runCatching { it.getMethod(name, String::class.java) }.getOrNull() }
+
+    private fun logI(msg: String) = logAt('i', msg, logIMethod)
+
+    private fun logW(msg: String) = logAt('w', msg, logWMethod)
+
+    private fun logAt(level: Char, msg: String, method: java.lang.reflect.Method?) {
+        val sink = logSink
+        if (sink != null) {
+            runCatching { sink(level, msg) }
+            return
+        }
+        val inst = logXInstance ?: return
+        val m = method ?: return
+        runCatching { m.invoke(inst, msg) }
+    }
+
+    /** 清空账户目录缓存：导出根被用户改掉 / 目录被外部删除 / 单测要测真实扫描时调用 */
+    fun clearAccountDirCache() {
+        accountDirCache.clear()
+    }
+
+    /**
+     * 目录名是不是该 wxid 的账户目录（`wxid` 或 `昵称(wxid)`）。
+     *
+     * 只做**精确尾部**比对，理由见本节判据 2：`contains` 会把 `老王(wxid_a2)` 认成 `wxid_a`。
+     */
+    fun isAccountDirOf(dirName: String, wxid: String): Boolean {
+        val w = safeName(wxid, 64)
+        if (w.isEmpty()) return false
+        return dirName == w || dirName.endsWith("($w)")
+    }
+
+    /**
+     * 从**目录名**反解账户键（`昵称(wxid)` 取最后一对括号 / 纯 `wxid` 目录用它自己）。
+     *
+     * 用途：不依赖导出名单地整理磁盘目录（R100b）—— 用户在文件管理器里看到的就是这些目录名，
+     * 不能因为「这个好友不在导出名单里」就让他的目录永远停在一个认不出的旧名字上。
+     *
+     * ⛔ 括号里必须是**ASCII 账号形状**（`A-Za-z0-9_-`，3~64 位）才算。理由：真机有
+     * `张(三)` 这种昵称自带括号的目录，若按字面取「三」，`李(三)` 会被并成同一个人 ——
+     * 串台比多一个目录难发现得多。认不出返回 `null`（调用方跳过，什么都不动）。
+     */
+    fun wxidFromDirName(dirName: String): String? {
+        val n = dirName.trim()
+        if (n.isEmpty()) return null
+        if (!n.endsWith(")")) return if (isWxidShaped(n) && n != UNKNOWN_USER) n else null
+        val open = n.lastIndexOf('(')
+        if (open <= 0 || open >= n.length - 1) return null
+        val inner = n.substring(open + 1, n.length - 1).trim()
+        return if (isWxidShaped(inner) && inner != UNKNOWN_USER) inner else null
+    }
+
+    /** wxid 的形状：ASCII 标识符（微信 wxid 恒为 `wxid_…`，也可能是自定义微信号） */
+    private fun isWxidShaped(s: String): Boolean {
+        if (s.length !in 3..64) return false
+        if (!s.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }) {
+            return false
+        }
+        // ⛔ 必须含字母（复验 P2-3）：纯数字（`A(2024)` / `B(2024)` 这种按年份建的目录）
+        //   会被反解成同一个账号 ⇒ 两个人的目录被并到一起。真 wxid 一定有字母。
+        return s.any { it in 'A'..'Z' || it in 'a'..'z' }
+    }
+
+    /**
+     * 取该好友在 [root] 下的导出目录，并把历史上因昵称变更分裂出的同 wxid 目录并入。
+     *
+     * @param create `true`（默认，导出主循环用）：目录不存在就建出来。
+     *   `false`（图片/视频回填、探针用）：**只定位、不落盘**。
+     *   ⛔ 这几个调用点原来是纯字符串拼接、零 IO；如果扫描时也 `mkdirs`，会给
+     *   「从没导出过任何动态」的好友造一堆空文件夹，根目录被空壳灌满（R99 复核 P0-1）。
+     *   已存在的分裂目录**照样归并、有备注照样改名**（这两个动作只作用于已有目录，不会造新壳）。
+     *
+     * @param remark 备注原文（没有就传 null/空白）。非空 ⇒ 目录名必须等于 `备注(wxid)`，不同就改名；
+     *   为空 ⇒ 沿用既有目录名 —— 用户要的是「昵称改了别另起炉灶」，不是「跟着昵称一直改」。
+     *
+     * 返回最终使用的目录。**不抛异常**：任何整理失败都退回 `userDir(displayName, wxid)`。
+     */
+    fun accountDir(
+        root: File,
+        displayName: String?,
+        wxid: String?,
+        create: Boolean = true,
+        remark: String? = null,
+    ): File {
+        val w = safeName(wxid, 64)
+        // 判据 3：wxid 不可用 ⇒ 不认领、不合并任何已有目录
+        if (w.isEmpty() || w == UNKNOWN_USER) {
+            val d = File(root, userDir(displayName, null))
+            if (create) runCatching { d.mkdirs() }
+            return d
+        }
+        val remarkClean = safeName(remark)
+        val wantName = userDir(remarkClean.ifEmpty { displayName }, w)
+        val key = root.path + '\u0000' + w
+
+        /** 缓存命中校验；不复用会返回 null 让调用方重扫 */
+        fun cachedHit(): File? {
+            val name = accountDirCache[key] ?: return null
+            val hit = File(root, name)
+            if (!hit.isDirectory) {
+                accountDirCache.remove(key) // 目录被外部删了：缓存作废，重新扫描
+                return null
+            }
+            // ⛔ 缓存键里没有 remark：同一进程内只要曾经以「没备注」解析过一次
+            // （viddl 探针先跑、或首次查库时 remark 还没同步），后面带着备注来也会直接命中旧名
+            // ⇒ 整个微信进程都不再改名。有备注且名字对不上就作废重扫（重扫会走到改名）。
+            if (remarkClean.isNotEmpty() && hit.name != wantName) {
+                accountDirCache.remove(key)
+                return null
+            }
+            return hit
+        }
+
+        cachedHit()?.let { return it }
+        synchronized(DIR_LOCK) {
+            cachedHit()?.let { return it }
+            val r = runCatching { resolveAccountDir(root, displayName, w, remark) }
+                .getOrElse { Resolved(File(root, userDir(displayName, w)), true) }
+            if (create) runCatching { r.dir.mkdirs() }
+            // ⛔ create=false 且目录确实不存在时**不能写缓存**：缓存里存一个不存在的名字，
+            // 命中校验 `isDirectory` 每次都失败 ⇒ 每行都全量 listFiles（回填 200 行 × 上千目录）。
+            // 合并/改名有失败时也不写：留到本进程下次再试，别把失败钉死到进程结束。
+            val nameOk = remarkClean.isEmpty() || r.dir.name == wantName
+            if ((create || r.dir.isDirectory) && r.mergeOk && nameOk) accountDirCache[key] = r.dir.name
+            return r.dir
+        }
+    }
+
+    /** [resolveAccountDir] 的结果：最终目录 + 这轮归并是否全部成功 */
+    private class Resolved(val dir: File, val mergeOk: Boolean)
+
+    /** 扫 root → 选主 → 合并 →（有备注时）改名；只在 [accountDir] 的锁内调用 */
+    private fun resolveAccountDir(root: File, displayName: String?, w: String, remark: String?): Resolved {
+        // 名字来源：备注优先（备注是用户自己起的，稳定且是他认知里的名字）；没备注才用昵称。
+        // 只影响「该叫什么」，不影响「复用哪个目录」—— 复用永远按 wxid 找。
+        val shown = safeName(remark).ifEmpty { displayName }
+        val want = userDir(shown, w)
+        val owned = runCatching { root.listFiles() }.getOrNull()
+            ?.filter { it.isDirectory && isAccountDirOf(it.name, w) }
+            .orEmpty()
+        if (owned.isEmpty()) {
+            // ⛔ 不在这里 mkdirs：是否落盘由 [accountDir] 按 create 统一决定
+            return Resolved(File(root, want), true)
+        }
+        val keeper = pickKeeper(owned, want)
+        var ok = true
+        if (owned.size > 1) {
+            var moved = 0
+            var skipped = 0
+            var dropped = 0
+            var failed = 0
+            for (d in owned) {
+                if (d.name == keeper.name) continue
+                val st = mergeInto(d, keeper)
+                moved += st.moved
+                skipped += st.skipped
+                failed += st.failed
+                if (st.removed) dropped++
+            }
+            if (failed > 0) ok = false
+            // 只打目录名，不打任何正文/昵称以外的用户内容
+            logI(
+                "DIRMERGE wxid=$w keeper=${keeper.name} moved=$moved skipped=$skipped " +
+                    "dropped=$dropped failed=$failed"
+            )
+        }
+        // 改名放在合并**之后**：先保证数据都归到一个目录里，改名只是换块牌子。
+        // 没备注就不改名 —— 用户要的是「昵称改了不要另起炉灶」，不是「跟着昵称一直改」。
+        return Resolved(renameToRemarkName(keeper, want, safeName(remark).isNotEmpty()), ok)
+    }
+
+    /**
+     * 有备注 ⇒ 目录名必须等于「备注(wxid)」；没备注 ⇒ 原样返回（沿用既有目录名）。
+     *
+     * 真机样本：好友 `nickname=11🐰 / conRemark=菟纸姐姐`，磁盘上却叫 `11🐰(wxid…)` 和
+     * `菟纸小姐姐🐰(wxid…)` —— 只合并不改名，用户会看到一个自己认不出的文件夹名。
+     */
+    private fun renameToRemarkName(keeper: File, want: String, hasRemark: Boolean): File {
+        if (!hasRemark || keeper.name == want) return keeper
+        val target = File(keeper.parentFile, want)
+        if (target.exists()) return keeper // 目标名已被占（理论上选主时就该选它），不动
+        return if (runCatching { keeper.renameTo(target) }.getOrDefault(false)) {
+            logI("DIRRENAME ${keeper.name} -> $want")
+            target
+        } else {
+            // 改名失败不影响导出：继续用旧名写，下次再试
+            logW("DIRRENAME fail ${keeper.name} -> $want")
+            keeper
+        }
+    }
+
+    /**
+     * 选主：优先「正好是当前该有的名字」，否则最近修改的，同时间按名字升序（确定性）。
+     */
+    private fun pickKeeper(dirs: List<File>, want: String): File {
+        dirs.firstOrNull { it.name == want }?.let { return it }
+        return dirs.sortedWith(
+            compareByDescending<File> { it.lastModified() }.thenBy { it.name }
+        ).first()
+    }
+
+    /** [mergeInto] 的统计：搬成功 / 目标已存在跳过 / 源目录被删 / rename 失败 */
+    private class MergeStat(val moved: Int, val skipped: Int, val removed: Boolean, val failed: Int)
+
+    /**
+     * 把 [src] 的日期子目录里的文件搬到 [dst]，语义见本节判据 5。
+     *
+     * ⛔ 目标日期目录**延迟到真要搬文件时才建**：如果两个目录里同名文件全冲突，
+     * 先 mkdirs 就会在 keeper 下造一个空日期目录（复核 P1-3）。
+     * ⛔ 目标已存在一律跳过，不交给 `renameTo` 去处理 —— Windows 上它对已存在的目标返回 false，
+     * Linux/Android 上却会**静默覆盖**，同一个判断在两个平台语义相反。
+     */
+    private fun mergeInto(src: File, dst: File): MergeStat {
+        var moved = 0
+        var skipped = 0
+        var failed = 0
+        val days = runCatching { src.listFiles() }.getOrNull()
+            ?.filter { it.isDirectory && DAY_NAME_RE.matches(it.name) }
+            .orEmpty()
+        for (day in days) {
+            val dayTarget = File(dst, day.name)
+            var targetDir: File? = null
+            val files = runCatching { day.listFiles() }.getOrNull().orEmpty()
+            for (f in files) {
+                // 只按需求搬日期目录里的文件；未知子目录原样留着，绝不递归瞎搬
+                if (f.isDirectory) continue
+                if (File(dayTarget, f.name).exists()) {
+                    skipped++ // 目标已存在：跳过。覆盖会把两份不同的内容变成一份
+                    continue
+                }
+                val t = targetDir ?: run {
+                    if (!dayTarget.isDirectory) runCatching { dayTarget.mkdirs() }
+                    targetDir = dayTarget
+                    dayTarget
+                }
+                if (runCatching { f.renameTo(File(t, f.name)) }.getOrDefault(false)) {
+                    moved++
+                } else {
+                    // renameTo 失败（跨挂载点 / 权限）：留日志，文件和目录都不动，下次再试
+                    failed++
+                    logW("DIRMERGE rename fail ${src.name}/${day.name}/${f.name}")
+                }
+            }
+            // 搬空的日期子目录要收掉，否则源账户目录永远「非空」，后面删不掉
+            runCatching { if (day.listFiles().isNullOrEmpty()) day.delete() }
+        }
+        val empty = runCatching { src.listFiles() }.getOrNull().isNullOrEmpty()
+        val removed = if (empty) runCatching { src.delete() }.getOrDefault(false) else false
+        return MergeStat(moved, skipped, removed, failed)
+    }
 
     fun textFileName(snsId: Long): String = "$snsId$TEXT_EXT"
 
@@ -957,6 +1267,149 @@ object MomentsLogic {
         val content: ByteArray?,
     )
 
+    /** 纯图/纯视频动态导出时正文段的占位（代替库里的那条 CDN 链接） */
+    const val NO_BODY_TEXT = "(无文字)"
+
+    /**
+     * 整段正文是不是**只有一个链接**：含 `://`、无空格、无换行。
+     *
+     * ⚠️ 语义必须和 `MomentsExportPreviewPage.looksLikeUrlOnly` **逐字一致**（那边后续改成委托这里）。
+     * 别在这里加 trim / 大小写 / `\r` 之类的小动作，否则导出侧吃掉正文、预览侧还显示链接。
+     */
+    fun looksLikeUrlOnly(body: String): Boolean =
+        body.contains("://") && !body.contains(' ') && !body.contains('\n')
+
+    /**
+     * 微信图/视频 CDN 的域名特征（真机实测到的两种：
+     * `http://shmmsns.qpic.cn/mmsns/…`、`http://wxapp.tc.qq.com/251/20302/stodownload?…`）。
+     *
+     * ⛔ 不能拿「这条有媒体」（`extractUrls` 非空）当判据：正文那条链接**本身**就在
+     * `extractUrls` 里，条件恒真（第一版就是这么写的，用例当场红）。
+     * ⛔ 也不能「凡裸链接就吃」：用户自己写的外链（`ftp://`、公众号文章 `mp.weixin.qq.com`）
+     * 会被一起吃掉。只认微信自己的 CDN 域名。
+     */
+    /**
+     * 微信自家的**非内容**域名：出现在正文里时是机器文案，不是人写的字。
+     *
+     * - `qpic.cn` / `tc.qq.com`：图片 / 视频 CDN。
+     * - `support.weixin.qq.com`：视频动态（type=15）的固定模板
+     *   `微信小视频"`https://support.weixin.qq.com/…readtemplate?t=page/common_page__upgrade…`
+     *   真机 4 条样本全是这个形态，剥掉后只剩 `微信小视频`。
+     */
+    private val MEDIA_HOST_HINTS = listOf("qpic.cn", "tc.qq.com", "support.weixin.qq.com")
+
+    /** 整段正文是一条**微信媒体 CDN** 链接 ⇒ 它是媒体地址，不是人写的字 */
+    fun looksLikeMediaUrl(body: String): Boolean {
+        // ⛔ 不能用「含 :// 且无空格」代表「整段只是链接」：`看http://shmmsns.qpic.cn/x`
+        // 一个空格都没有，会把用户写的「看」整段替换掉。必须拿 URL 正则**整串匹配**。
+        val s = body.trim()
+        if (!URL_RE.matches(s)) return false
+        // host 用精确后缀比对：`notqpic.cn` / `qpic.cn.evil.com` 都不算命中
+        val host = s.substringAfter("://")
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringAfter('@')
+            .substringBefore(':')
+            .lowercase()
+        return MEDIA_HOST_HINTS.any { host == it || host.endsWith(".$it") }
+    }
+
+    /**
+     * 落盘用的正文：整段只是**微信媒体 CDN** 链接 ⇒ [NO_BODY_TEXT]。
+     *
+     * `extractText` 本身已经「非 URL 优先」（有文字就不会返回 URL），所以走到这里还是 URL
+     * 就说明这条动态除了媒体地址没有任何文字 —— 正是用户说「文字内容不需要链接」的那种。
+     * 其它情况一律原样：文字、文字里夹链接、用户存的外部链接都不能动。
+     */
+    fun bodyForExport(content: ByteArray?): String {
+        val text = extractText(content)
+        if (text.isEmpty()) return ""
+        val clean = stripInlineMediaUrl(text)
+        if (clean.isEmpty()) return NO_BODY_TEXT
+        return if (looksLikeMediaUrl(clean)) NO_BODY_TEXT else clean
+    }
+
+    /**
+     * 正文里**粘着**的微信媒体链接。真机形态（`Documents/WXGroup/moments/.../-3387741741165899098.txt`）：
+     *
+     * ```
+     * 拍摄于加州内华达山脉🏔️"lhttp://shmmsns.qpic.cn/mmsns/4bmz…/0(
+     * ```
+     *
+     * 这种既不是「纯链接正文」（[looksLikeMediaUrl] 要求整串匹配，遇中文直接 false），
+     * 也不是「人写的文字夹链接」（没有空格分隔），所以两套既有判据都放过了它 ——
+     * 用户看到的就是「一句话后面拖一长串 CDN 链接」。
+     *
+     * 判据（只认微信 CDN，外链一律不动）：
+     * - 找到第一个命中 [looksLikeMediaUrl] 的 URL ⇒ **切掉它及其后一切**；
+     * - 它就在开头 ⇒ 整段没文字（返回空串，由调用方换成 `(无文字)`）；
+     * - 切完清掉紧邻的 protobuf 结构残留（`tag(引号/括号) + 单字节长度` 这对，如 `"l`）。
+     *
+     * ⚠️ 取舍：正文写成「文字 + 微信 CDN + 更多文字」时，链接之后的文字会被一起丢掉。
+     * 微信自己的动态正文不会这么写（CDN 地址恒在末尾）；外链不受影响。
+     */
+    fun stripInlineMediaUrl(text: String): String {
+        val hit = URL_RE.findAll(text).firstOrNull { looksLikeMediaUrl(it.value) } ?: return text
+        if (hit.range.first == 0) return ""
+        return trimPbNoise(text.substring(0, hit.range.first))
+    }
+
+    /** 切掉 URL 后尾巴常留着 protobuf 的 `tag + 长度字节`（`"l` 这种），成对清掉再收尾 */    private fun trimPbNoise(s: String): String {
+        var r = s.trimEnd()
+        if (r.length >= 2) {
+            val last = r[r.length - 1]
+            val prev = r[r.length - 2]
+            val tagLike = prev == '"' || prev == '\'' || prev == '(' || prev == '['
+            if (tagLike && last.code in 0x20..0x7E) r = r.substring(0, r.length - 2).trimEnd()
+        }
+        return r
+    }
+
+    /** txt 里正文段的分隔标记；`renderText` 与历史清洗共用，避免两处字面量漂移 */
+    private const val BODY_MARK = "---- 正文 ----"
+
+    /** 已废弃的媒体段标记：R100 起不再写，但历史文件里还有，清洗时要认出来 */
+    private const val MEDIA_MARK_LEGACY = "---- 媒体 ----"
+
+    /**
+     * 把**已经写好的** txt 洗成「无链接」形态（历史文件兼容，R100）。
+     *
+     * 只做两件事，别的一律不动：
+     * 1. 砍掉 `---- 媒体 ----` 整段（用户要求「其他链接也取消」）；
+     * 2. 正文段整段只是微信 CDN 链接 ⇒ 换成 [NO_BODY_TEXT]。
+     *
+     * ⛔ 人写的文字、文字里夹的链接、公众号文章链接都不动 —— 那是用户自己的内容。
+     * ⛔ 两道护栏，防止误伤手工文件（复核 P1）：
+     *   ① 必须**以 `snsId=` 开头**（模块自己写的第一行），否则原样返回；
+     *   ② 标记必须出现在**行首**，用户正文里恰好写到这串字不会被当成段头切掉。
+     * 已经是干净形态时原样返回，调用方用 `!=` 判断要不要回写。
+     */
+    fun stripLinksInExportedText(raw: String): String {
+        if (!raw.startsWith("snsId=")) return raw
+        var s = raw
+        val media = indexOfLineStart(s, MEDIA_MARK_LEGACY)
+        if (media > 0) s = s.substring(0, media).trimEnd() + "\n"
+        // 取**第一个**行首正文标记：模块文件的段头永远在最前，正文里后出现的同名字串不受影响
+        val mark = indexOfLineStart(s, BODY_MARK)
+        if (mark < 0) return s
+        val head = s.substring(0, mark + BODY_MARK.length)
+        val body = s.substring(mark + BODY_MARK.length).trim()
+        if (body.isEmpty()) return s
+        if (looksLikeMediaUrl(body)) return head + "\n" + NO_BODY_TEXT + "\n"
+        // 历史文件里的「文字 + 粘连 CDN 链接」也要一起剥（真机主形态，见 [stripInlineMediaUrl]）
+        val slim = stripInlineMediaUrl(body)
+        if (slim == body) return s
+        if (slim.isEmpty()) return head + "\n" + NO_BODY_TEXT + "\n"
+        return head + "\n" + slim + "\n"
+    }
+
+    /** 只有**行首**出现的才算段标记（`indexOf` 在正文中间命中时继续往右找） */
+    private fun indexOfLineStart(raw: String, mark: String): Int {
+        var i = raw.indexOf(mark)
+        while (i > 0 && raw[i - 1] != '\n') i = raw.indexOf(mark, i + 1)
+        return i
+    }
+
     fun renderText(item: Item, zone: ZoneId = ZoneId.systemDefault()): String {
         val sb = StringBuilder()
         sb.append("snsId=").append(item.snsId).append('\n')
@@ -975,15 +1428,14 @@ object MomentsLogic {
         sb.append("类型=").append(item.type)
             .append(" 来源=").append(item.sourceType)
             .append(" localFlag=").append(item.localFlag).append('\n')
-        sb.append("---- 正文 ----\n")
-        val text = extractText(item.content)
+        sb.append(BODY_MARK).append('\n')
+        val text = bodyForExport(item.content)
         sb.append(if (text.isEmpty()) "(正文未能解析，原始 BLOB 已存入 wxgroup.db 的 sns_archive.content)" else text)
             .append('\n')
-        val urls = extractUrls(item.content)
-        if (urls.isNotEmpty()) {
-            sb.append("---- 媒体 ----\n")
-            for (u in urls) sb.append(u).append('\n')
-        }
+        // ⛔ 不再写 "---- 媒体 ----" 段（用户要求「其他链接也取消」）：
+        // 媒体文件已按 img_<snsId>_<i> / vid_<snsId>_<i> 落在同一个日期目录里，
+        // txt 只留能读的文字，不再带任何 URL。下载/回填链路走 content BLOB
+        // （`extractUrls` / `snsVideoUrls`），不读 txt，所以删这段不影响下载。
         return sb.toString()
     }
 
