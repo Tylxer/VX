@@ -323,15 +323,25 @@ object Rows {
                     numbersOnly = false,
                     multiline = false,
                     resetTo = Prefs.DEFAULT_EXPORT_PATH,
-                    // R28：需求 6.4 预留的「用系统文件选择器授权导出目录」入口。
-                    // 授权成功后 ExportDirSaf 已把路径写进 kv，这里再回调一次 onOk
-                    // 只为让行内摘要立刻刷新（写的是同一个值，无副作用）。
-                    extraButton = "用系统文件选择器挑选…" to {
-                        com.lx.wxgroup.feature.ExportDirSaf.launch(ctx) { msg ->
-                            UiKit.toast(ctx, msg)
-                            onOk(Kv.getString(spec.key))
-                        }
-                    },
+                    extraButtons = listOf(
+                        // R28：需求 6.4 预留的「用系统文件选择器授权导出目录」入口。
+                        // 授权成功后 ExportDirSaf 已把路径写进 kv，这里再回调一次 onOk
+                        // 只为让行内摘要立刻刷新（写的是同一个值，无副作用）。
+                        "用系统文件选择器挑选…" to { _ ->
+                            com.lx.wxgroup.feature.ExportDirSaf.launch(ctx) { msg ->
+                                UiKit.toast(ctx, msg)
+                                onOk(Kv.getString(spec.key))
+                            }
+                        },
+                        // 朋友圈-路径：只读预览该目录里已导出的动态（文本 + 图片缩略图）。
+                        // 传输入框当前值：用户手改/刚授权完想先看一眼时，看的就是自己填的路径；
+                        // 输入为空时预览页回落到 kv 里已保存的路径。全程只读，不写 kv。
+                        "预览已导出内容" to { current ->
+                            com.lx.wxgroup.ui.Panel.push(
+                                com.lx.wxgroup.feature.MomentsExportPreviewPage(current)
+                            )
+                        },
+                    ),
                     onOk = onOk,
                 )
             }
@@ -349,12 +359,13 @@ object Rows {
         multiline: Boolean,
         resetTo: String?,
         /**
-         * R28：输入框下方额外挂一个按钮（`文案` to `点击动作`）。
+         * 输入框下方额外挂的按钮列表（`文案` to `点击动作`）。
+         * 动作回调携带输入框当前文本 —— 预览类操作需要按用户看到/填的路径即时取数。
          *
          * ⚠️ 走自定义 View 而不是 AlertDialog 的按钮位：三个位（确定/取消/恢复默认）
          * 已被占满，而 AlertDialog 没有第四个标准位。
          */
-        extraButton: Pair<String, () -> Unit>? = null,
+        extraButtons: List<Pair<String, (String) -> Unit>> = emptyList(),
         onOk: (String) -> Unit,
     ) {
         val pad = UiKit.dp(ctx, 20)
@@ -383,8 +394,8 @@ object Rows {
         }
         root.addView(edit)
 
-        // R28：额外按钮（目前只有 PATH 用：调系统文件选择器挑导出目录）
-        val extraBtn = extraButton?.let { (label, _) ->
+        // 额外按钮（PATH 用：系统文件选择器挑目录 + 只读预览已导出内容）
+        val extraBtns = extraButtons.map { (label, _) ->
             Button(ctx).apply {
                 text = label
                 layoutParams = LinearLayout.LayoutParams(
@@ -405,11 +416,15 @@ object Rows {
         b.create().apply {
             // ⛔ R21：不走 Panel 的 dialog 必须单独清 ALT_FOCUSABLE_IM，否则输入框点了不弹键盘
             UiKit.clearAltFocusableIm(this, " Rows.input")
-            // 额外按钮：先把输入框里的手改值丢掉再跳系统选择器 —— 不 dismiss 的话
-            // 系统选择器的回传会被这个还活着的 dialog 盖住。
-            extraBtn?.setOnClickListener {
-                dismiss()
-                extraButton!!.second()
+            // 额外按钮：先 dismiss 再执行动作 —— 不 dismiss 的话，系统选择器的回传
+            // 会被这个还活着的 dialog 盖住；预览页也是独立弹窗，叠着会挡住。
+            // 动作回调携带输入框当前文本（快照后再 dismiss，避免取值时机竞态）。
+            extraBtns.forEachIndexed { i, btn ->
+                btn.setOnClickListener {
+                    val current = edit.text?.toString()?.trim().orEmpty()
+                    dismiss()
+                    extraButtons[i].second(current)
+                }
             }
             setOnShowListener {
                 getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
