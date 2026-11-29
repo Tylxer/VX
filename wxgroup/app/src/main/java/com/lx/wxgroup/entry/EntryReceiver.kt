@@ -161,6 +161,17 @@ object EntryReceiver {
             }
             ACTION_PROBE -> {
                 val op = intent.getStringExtra(EXTRA_OP) ?: return
+                // R70 payload 变异探针（非只读/主动注入/禁连发）：handles() 真正参与接线判定。
+                // 与 op=gconv 同款走 io{} 起线程；禁止 post 到 GroupConvStore 业务线程。
+                if (com.lx.wxgroup.probe.GconvDeleteProbe.handles(op)) {
+                    val sub = intent.getStringExtra("sub")
+                    io {
+                        for (l in com.lx.wxgroup.probe.GconvDeleteProbe.run(sub)) {
+                            LogX.i(l)
+                        }
+                    }
+                    return
+                }
                 when (op) {
                     // 清空落盘日志并归零计数。测试前发一条即可，
                     // 不用再 force-stop 两次重启微信（省 30 秒，也避开模块重载的不确定性）。

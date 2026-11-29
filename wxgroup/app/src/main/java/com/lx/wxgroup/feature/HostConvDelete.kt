@@ -59,6 +59,9 @@ object HostConvDelete {
     /** 开关：`chat.gconv_delete_notify ∧ chat.gconv_enabled`（install 时读一次的结果）。默认 false。 */
     fun isEnabled(): Boolean = enabled
 
+    /** 只读：宿主 classLoader 是否已在 install 里装载（探针 stat 的 installed 回显）。不改任何既有行为。 */
+    fun hasHostLoader(): Boolean = hostCl != null
+
     /**
      * 补发删除通知：`s4.b(5, s4, username)`（第二参传 s4 自己，对齐宿主 `y0.b(5,s4,user)` 的写法；
      * username 是 String 作为 Object 传入）。
