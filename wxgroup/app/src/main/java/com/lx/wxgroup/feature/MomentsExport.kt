@@ -910,11 +910,11 @@ object MomentsExport {
         // 空间不足已 abort 时不动盘（stop=true）。
         if (!stop && legacyTxts.isNotEmpty()) {
             val n = legacyTxts.size
-            // ⛔ 起点必须随轮次推进（复验 A）：每轮都从 0 开始的话，前 2000 个永远是同一批，
-            //   第 2001 个之后**永远轮不到** ⇒ 「历史 txt 全部去链接」不成立。
-            //   用轮次取模做轮转，不引入持久化游标（进程重启从 0 开始也无所谓，最多多扫一遍）。
-            val round = (runs.get() - 1).coerceAtLeast(0L)
-            val start = ((round * CLEAN_TXT_PER_RUN) % n).toInt()
+            // ⛔ 起点必须随轮次推进（复验 A）：每轮都从 0 开始的话，前 CLEAN_TXT_PER_RUN 个永远是同一批，
+            //   其后的**永远轮不到** ⇒「历史 txt 全部去链接」不成立。
+            // ⛔ R101 P2-1：游标必须**落盘**（`Keys.MOMENTS_TXT_CLEAN_CURSOR`）。原先存在进程内 `runs` 里，
+            //   冷启归零 ⇒ 微信一重启就回到第 0 个；冷启频繁的用户等于只有前 2000 个文件被洗过。
+            val start = MomentsLogic.txtCleanStart(Kv.getString(Keys.MOMENTS_TXT_CLEAN_CURSOR), n)
             var k = 0
             var scanned = 0
             while (k < n && k < CLEAN_TXT_PER_RUN) {
@@ -923,6 +923,7 @@ object MomentsExport {
                 scanned++
                 if (cleanLegacyTxt(f)) cleaned++
             }
+            Kv.putString(Keys.MOMENTS_TXT_CLEAN_CURSOR, MomentsLogic.nextTxtCleanCursor(start, scanned, n))
             // 不论改没改都打：`changed=0` 才可能是「盘上已干净」，不打就分不清「没洗」和「没轮到」
             LogX.i("$TAG txt clean scanned=$scanned changed=$cleaned total=$n start=$start")
         }

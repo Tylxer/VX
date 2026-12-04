@@ -930,9 +930,7 @@ object AntiRevoke {
      * 「这条消息是不是自己发的」「撤回走的是哪种形态」全靠这些字段判断，
      * 而它们的取值跟预期对不上时，只能把真实数据打出来看（靠猜会浪费很多轮真机验证）。
      *
-     * 用法：
-     * `adb shell am broadcast -a com.lx.wxgroup.action.PROBE -p com.tencent.mm \
-     *      --es op ardump [--es sub all] [--ei n 12]`
+     * ⚠️ R102 正式版已移除 `action.PROBE` 诊断广播，本方法只保留实现、无对外入口。
      *
      * @param onlyRevoked true = 只看 type 低 16 位是 10000 / 10002 的记录（默认）
      */
@@ -973,9 +971,8 @@ object AntiRevoke {
     }
 
     /**
-     * 「隐藏撤回提示」的一致性自检（诊断用）：
-     * `adb shell am broadcast -a com.lx.wxgroup.action.PROBE -p com.tencent.mm \
-     *      --es op archeck --es talker wxid_xxx [--ei n 58]`
+     * 「隐藏撤回提示」的一致性自检（诊断用）。
+     * ⚠️ R102 正式版已移除 `action.PROBE` 诊断广播，本方法只保留实现、无对外入口。
      *
      * **为什么需要它**：改写日志能看到 SQL 被改了、也没熔断，但界面上提示还在 ——
      * 这时候必须区分两种根本不同的失败：

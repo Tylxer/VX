@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """真机回路编排器 —— 目的是少烧 token、少等编译。
 
+⚠️ R102 起（正式版 1.0.0）模块已删除 `com.lx.wxgroup.action.PROBE` 广播及全部 `op=` 诊断分支。
+   本文件的 `probe <op>` 命令、以及 `tools/*.py` 场景里所有 `action.PROBE` 调用，
+   对 1.0.0 安装包**静默无效**。下面名称以 probe 开头的命令都是 0.x 开发版的历史取证工具，
+   仅用于复现旧结论；正式版排障请用 `q <正则>` 读 LogX 日志，或走模块面板的功能入口。
+
 用法（工作区根目录）：
   python tools/dev.py loop <场景名> [--skip-build] [--grep 正则] [--n 40]
       场景名 = tools/_<场景名>.py 里的 <场景名>，如 snssim / snsfake / snsmark

@@ -13,7 +13,7 @@ import java.io.File
  * 2. `prepareBigImg` 下载姿势照抄 AutoHdImg（F8/O8/o2/t==1/TYPE_HD/listener）；
  * 3. 三门槛 + 独立临时文件命名 + `.part`→flush→rename 写入纪律；
  * 4. 清理三档（0/0 回包成功删 / false 返回删 / 无硬编码 cache 根）；
- * 5. `Keys.FORWARD_P3_BIGIMG` 名与默认值 + `EntryReceiver` 的 `p3`/`p3on`/`p3off` 分支。
+ * 5. `Keys.FORWARD_P3_BIGIMG` 名与默认值（开关由设置页直接读写，调试广播 op 已移除）。
  * 6. 【P0-1 必修】异步落盘结果消费：`fv.e0.q`/`l0` 成功回调回读 `o2(localId)` → `p3SrcOf`
  *    → 三门槛 → 写 `@Volatile p3BigImgPath` + 置 `p3BigImgReady`；`resendFile` 两态判定
  *    （ready+门槛用新路径，否则回退快照），绝不写坏路径。
@@ -27,7 +27,6 @@ import java.io.File
  * - M1：准入门禁 `P3AdmitGate.admit(srcFile, false)` 改成 `..., true)`（把来路不明的绝对路径强制 strict shape）
  *   ⇒ [threeThresholdsAndPartDiscipline] 红；
  * - M2：send 去掉第 6 参 ⇒ [resendFilePassesSixthArg] 红；
- * - M3：删 `p3off` 分支 ⇒ [entryReceiverOpsLocked] 红；
  * - M4：回调不置 `p3BigImgReady = true` ⇒ [p0AsyncResultConsumed] 红；
  * - M5：回调不监听 `q`/`l0` ⇒ [p0AsyncResultConsumed] 红；
  * - M6：`resendFile` 去掉两态回退（恒用快照）⇒ [p0AsyncResultConsumed] 红；
@@ -39,7 +38,6 @@ class R76P3WireTest {
     companion object {
         private const val FF = "app/src/main/java/com/lx/wxgroup/feature/ForceForward.kt"
         private const val KEYS = "app/src/main/java/com/lx/wxgroup/data/Keys.kt"
-        private const val ENTRY = "app/src/main/java/com/lx/wxgroup/entry/EntryReceiver.kt"
     }
 
     // ------------------------------------------------ 1) 第 6 参传递（去注释判定）
@@ -145,7 +143,7 @@ class R76P3WireTest {
         )
     }
 
-    // ------------------------------------------------ 5) 开关 + 广播分支
+    // ------------------------------------------------ 5) 开关
 
     /** Keys key 名 + 默认开（P3 是修复，可反向对照）。 */
     @Test
@@ -153,15 +151,6 @@ class R76P3WireTest {
         assertTrue(
             "Keys key 名与默认值（默认 true）必须锁定",
             keysOk(codeLines(source(KEYS)))
-        )
-    }
-
-    /** EntryReceiver 的 p3 / p3on / p3off 分支必须真实在 when(op) 里。 */
-    @Test
-    fun entryReceiverOpsLocked() {
-        assertTrue(
-            "EntryReceiver 必须有 p3/p3on/p3off 三个 op 分支",
-            entryOpsOk(codeLines(source(ENTRY)))
         )
     }
 
@@ -186,13 +175,6 @@ class R76P3WireTest {
     fun mutationDroppedSixthArgIsDetected() {
         val mutated = codeLines(source(FF)).map { it.replace("snap, bigImgPath)", "snap)") }
         assertFalse("send 去掉第 6 参必须被判红", sixthArgOk(mutated))
-    }
-
-    /** M3：删掉 p3off 分支，广播分支判据必须判红。 */
-    @Test
-    fun mutationDroppedP3OffOpIsDetected() {
-        val mutated = codeLines(source(ENTRY)).filterNot { it == "\"p3off\" -> {" }
-        assertFalse("删掉 p3off 分支必须被判红", entryOpsOk(mutated))
     }
 
     /** M4：回调不置 ready=true（改回 false），P0-1 判据必须判红。 */
@@ -271,14 +253,6 @@ class R76P3WireTest {
             code.any {
                 it == "Keys.FORWARD_P3_BIGIMG, PrefKind.SWITCH, \"true\", \"聊天\","
             }
-
-    /** EntryReceiver 三个 op 分支 + 真实写开关。 */
-    private fun entryOpsOk(code: List<String>): Boolean =
-        code.any { it == "\"p3\" -> {" } &&
-            code.any { it == "\"p3on\" -> {" } &&
-            code.any { it == "\"p3off\" -> {" } &&
-            code.any { "Kv.putBool(Keys.FORWARD_P3_BIGIMG, true)" in it } &&
-            code.any { "Kv.putBool(Keys.FORWARD_P3_BIGIMG, false)" in it }
 
     /**
      * P0-1 判据：字段 / 回调 / 回读 / 两态 四段全在才算绿。

@@ -51,6 +51,18 @@ object Panel {
     private var body: LinearLayout? = null
     private var backBtn: Button? = null
 
+    /** 面板整体关闭时的回调（用于释放面板外挂的重资源，如播放器弹窗）。重复注册同一实例只保留一份 */
+    private val closeHooks = ArrayList<() -> Unit>()
+
+    /**
+     * 本面板生命周期的关闭钩子是否已回放。
+     *
+     * ⛔ 必须有这个闸：面板有**两条**关闭路径 —— ①「关闭」按钮 / 返回键 ⇒ [closeInternal]；
+     * ②**点遮罩** ⇒ Dialog 自己 cancel，只走 `setOnDismissListener`，**不经过 [closeInternal]**。
+     * 只在 closeInternal 里回放会漏掉②（R101 自查发现），两处都调又会让同一个钩子跑两遍。
+     */
+    private var closeFired = false
+
     /** 内容区最大高度（屏幕占比）。超过就滚动，不让弹窗顶到状态栏 */
     private const val BODY_RATIO = 0.62f
 
@@ -110,6 +122,30 @@ object Panel {
         mainHandler.post { closeInternal() }
     }
 
+    /**
+     * 注册「面板整体关闭」回调（R101 P2-5）。
+     *
+     * 面板外挂的重资源（如预览页的播放器弹窗）不属于 [Panel] 的 Dialog，面板关闭时没人 dismiss 它 ⇒
+     * 泄漏 + 音频继续播。钩子长期注册、不清空（[openInternal] 开头也会走 [closeInternal]，
+     * 重开面板时同样会释放，行为正确）；同一实例重复注册只保留一份。
+     *
+     * ⛔ 调用方**必须**用 `private val hook: () -> Unit = { ... }` 持有同一实例再传进来。
+     *   每次现写 lambda 字面量会得到新对象，`===` 去重失效 ⇒ 钩子无限累积（R101 复核 O-7）。
+     */
+    fun addCloseHook(hook: () -> Unit) {
+        if (closeHooks.none { it === hook }) closeHooks.add(hook)
+    }
+
+    /** 回放关闭钩子；同一面板生命周期只跑一次（见 [closeFired]） */
+    private fun notifyCloseHooks() {
+        if (closeFired) return
+        closeFired = true
+        // 先快照再回放：钩子里若再次调 Panel.close() 不会 ConcurrentModification
+        for (h in closeHooks.toList()) {
+            runCatching { h() }.onFailure { LogX.w("Panel closeHook failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
     // ------------------------------------------------------------- 内部实现
 
     private fun openInternal(page: PanelPage) {
@@ -119,6 +155,7 @@ object Panel {
             return
         }
         closeInternal()
+        closeFired = false // 新面板生命周期：钩子闸复位（上面那次 closeInternal 已回放过上一轮的钩子）
         stack.clear()
         stack.add(page)
         ctx = c
@@ -179,6 +216,8 @@ object Panel {
             d.window?.decorView?.post { UiKit.clearAltFocusableIm(d, " Panel(post)") }
         }
         d.setOnDismissListener {
+            // ⛔ 点遮罩走这条（不进 closeInternal）⇒ 钩子必须在这里也回放，否则播放器不停
+            notifyCloseHooks()
             dialog = null
             body = null
             backBtn = null
@@ -209,6 +248,8 @@ object Panel {
     }
 
     private fun closeInternal() {
+        // 回放关闭钩子（与「点遮罩」路径共用 closeFired 闸，两处都调也只跑一次）
+        notifyCloseHooks()
         runCatching { dialog?.dismiss() }
             .onFailure { LogX.w("Panel dismiss failed: ${it.javaClass.simpleName}") }
         dialog = null

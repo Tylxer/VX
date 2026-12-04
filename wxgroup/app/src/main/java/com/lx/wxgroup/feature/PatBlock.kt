@@ -45,21 +45,8 @@ import java.util.HashSet
  * 2. 无参 void，跳过实现只要 `param.result = null`，没有返回值语义要猜；
  * 3. 业务层锚点同时覆盖 `zx2/d#handleMessage` 那条旁路（同一执行体）。
  *
- * 取证入口（零猜测锚点，随时可跑）：
- * ```
- * adb shell am broadcast -a com.lx.wxgroup.action.PROBE -p com.tencent.mm \
- *   --es op quiet --es sub pat --es sub2 dbltap    # 开启：hook GestureDetector#onTouchEvent 打栈
- * # 去聊天页双击一次对方头像，然后：
- * python tools/dev.py q 'PATDBG'     # 看 dbltap-listener= 与栈里的微信真实类名/方法名
- * adb shell am broadcast -a com.lx.wxgroup.action.PROBE -p com.tencent.mm \
- *   --es op quiet --es sub pat --es sub2 dbltapoff # 关闭（卸载 hook）
- *
- * ⚠️ action 是 PROBE（不是 QUIET，模块没有这个 action，照旧注释敲会静默无输出）；
- * 入口统一走 `op=quiet`：`--es sub pat` 是**路由**（选中本功能），
- * `--es sub2` 才是本功能的子命令（dbltap/dbltapoff/anchor/status）。
- * 两个参数不能混 —— 早先只用一个 sub 时，sub2 这些子命令根本传不进来。
- * ```
- * 拿到真实类名/方法名后回填下面三个常量即可生效。
+ * 取证入口已于 R102 正式版移除（`action.PROBE` 诊断广播整体删除）；
+ * 下面三个常量是本功能依据真实取证结论固化的锚点，改动须重新取证。
  */
 object PatBlock {
 

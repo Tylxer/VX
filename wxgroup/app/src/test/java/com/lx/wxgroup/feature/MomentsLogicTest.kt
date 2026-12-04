@@ -1313,4 +1313,25 @@ class MomentsLogicTest {
         assertNull("未知用户目录不参与整理", MomentsLogic.wxidFromDirName("未知用户(unknown)"))
         assertNull(MomentsLogic.wxidFromDirName(""))
     }
+
+    // ----------------------------------------- R101 P2-1 清洗轮转游标
+
+    @Test
+    fun txtCleanStartHandlesDirtyAndStaleCursor() {
+        assertEquals("没有游标 ⇒ 从 0 开始", 0, MomentsLogic.txtCleanStart(null, 100))
+        assertEquals("空串 ⇒ 0", 0, MomentsLogic.txtCleanStart("", 100))
+        assertEquals("脏值 ⇒ 0", 0, MomentsLogic.txtCleanStart("abc/def", 100))
+        assertEquals("n=0 ⇒ 0", 0, MomentsLogic.txtCleanStart("7/0", 0))
+        assertEquals("总数一致 ⇒ 原样", 2000, MomentsLogic.txtCleanStart("2000/9000", 9000))
+        assertEquals("总数变小 ⇒ 按取模折算，不是归零", 500, MomentsLogic.txtCleanStart("2000/3000", 1500))
+        assertEquals("越界 ⇒ 夹到 n-1", 99, MomentsLogic.txtCleanStart("500/100", 100))
+    }
+
+    @Test
+    fun nextTxtCleanCursorAdvancesAndWraps() {
+        assertEquals("正常推进", "4000/9000", MomentsLogic.nextTxtCleanCursor(2000, 2000, 9000))
+        assertEquals("扫到底回绕到 0", "0/2000", MomentsLogic.nextTxtCleanCursor(0, 2000, 2000))
+        assertEquals("部分扫完不回绕", "1500/2000", MomentsLogic.nextTxtCleanCursor(0, 1500, 2000))
+        assertEquals("n=0 不写游标", "", MomentsLogic.nextTxtCleanCursor(0, 0, 0))
+    }
 }

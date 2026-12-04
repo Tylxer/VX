@@ -49,18 +49,6 @@ import com.lx.wxgroup.feature.DndWindow
 import com.lx.wxgroup.feature.AutoDndGroup
 import com.lx.wxgroup.feature.RedPacket
 import com.lx.wxgroup.hook.PlusMenu
-import com.lx.wxgroup.probe.ChatListProbe
-import com.lx.wxgroup.probe.ChatOpenProbe
-import com.lx.wxgroup.probe.DexProbe
-import com.lx.wxgroup.probe.HostCacheRefreshProbe
-import com.lx.wxgroup.probe.LabelHuntProbe
-import com.lx.wxgroup.probe.MenuHuntProbe
-import com.lx.wxgroup.probe.MenuProbe
-import com.lx.wxgroup.probe.MuteSetterProbe
-import com.lx.wxgroup.probe.RevokeHuntProbe
-import com.lx.wxgroup.probe.SendProbe
-import com.lx.wxgroup.probe.SnsHuntProbe
-import com.lx.wxgroup.probe.UiProbe
 import com.lx.wxgroup.util.LogX
 
 /**
@@ -125,14 +113,6 @@ class HookEntry : IXposedHookLoadPackage {
             }
         }
 
-        // 取证探针：只留 classLoader，不打任何钩子（平时零开销）。
-        // 需要取证时发广播 op=menuhunt / op=revoke sub=on 才临时装钩，off 会全部 unhook。
-        MenuHuntProbe.prepare(lpparam)
-        RevokeHuntProbe.prepare(lpparam)
-        SnsHuntProbe.prepare(lpparam)
-        LabelHuntProbe.prepare(lpparam)
-        MuteSetterProbe.prepare(lpparam)
-        SendProbe.prepare(lpparam)
         TextSender.prepare(lpparam)
         FileSender.prepare(lpparam)
         // R86c Q4b：恢复 ForwardCdnFieldHook 写 hook（m1.e before）。
@@ -142,7 +122,7 @@ class HookEntry : IXposedHookLoadPackage {
         // 唯一权威规格：../docs/_r86c_r0e_route2_verdict.md 文首 R1-R4 + §3.1~§3.7。
         runCatching { ForwardCdnFieldHook.install(lpparam) }
             .onFailure { LogX.w("ForwardCdnFieldHook install failed: ${it.javaClass.simpleName}") }
-        FileSenderB.prepare(lpparam)   // B 档探针：只在 op=forward sub=fileb 手动触发
+        FileSenderB.prepare(lpparam)   // B 档探针预留：当前无对外入口（R102）
 
         ContactSync.init(context)
         HostContext.setApp(context)
@@ -168,12 +148,7 @@ class HookEntry : IXposedHookLoadPackage {
         val apkPaths = DexKitLocator(lpparam).apkPaths()
         apkPaths.forEachIndexed { index, path -> LogX.i("host apk[$index]=$path") }
 
-        // ---- 定位阶段的探针已全部摘除 ----
-        // UiProbe / MenuProbe / ChatListProbe 当初用来定位 Fragment / Adapter / 字段，
-        // 锚点结论已经写进各自的业务类注释里，探针本身对成品零贡献；
-        // 而且它们 hook 了 Fragment.performResume / onHiddenChanged / setUserVisibleHint
-        // 这些**tab 切换热路径**（ChatListProbe 每次还要枚举上千个 Activity 类），
-        // 会明显拖慢宿主页面切换 —— 一律不再安装。
+        // ---- 定位阶段的探针已全部移除，结论固化在业务类注释中 ----
 
         // ---- M3：会话列表顶部注入「我的分组」条 ----
         runCatching {
@@ -236,11 +211,6 @@ class HookEntry : IXposedHookLoadPackage {
         runCatching {
             GconvPage.install(lpparam)
         }.onFailure { LogX.e("GconvPage install failed", it) }
-
-        // ---- M4-C 探针：会话页打开时打出 Chat_User（验证「点第 N 行开第 N 行」）----
-        runCatching {
-            ChatOpenProbe.install(lpparam)
-        }.onFailure { LogX.e("ChatOpenProbe install failed", it) }
 
         // ---- S3：主界面右上角「+」菜单底部加一行「分组模块」 ----
         runCatching {
@@ -346,40 +316,6 @@ class HookEntry : IXposedHookLoadPackage {
             AutoDndGroup.install(lpparam)
         }.onFailure { LogX.e("AutoDndGroup install failed", it) }
 
-        // ---- R66：统一只读取证探针 HCR（hook 常驻、默认静默，广播 op=hcr sub=on 开）----
-        // 放在正常 install 序列里（AutoDndGroup 之后），**不进** DexProbe 那段因
-        // libdexkit.so 加载失败被禁用的块 —— 本探针只用 XposedHelpers 硬编码混淆名，
-        // 不依赖 DexKit。全部落点只打日志、不写 param、不主动调宿主方法。
-        runCatching { HostCacheRefreshProbe.install(lpparam) }
-            .onFailure { LogX.w("HostCacheRefreshProbe install failed: ${it.javaClass.simpleName}") }
-
-        // ---- R73：图片 NetScene 只读取证探针 INP（hook 常驻、默认静默，广播 op=inp sub=on 开）----
-        // 抓 j2.onGYNetEnd 的 3 个 int + errMsg 与 j2 构造器 ori 路径，落锤「入队 true 但发送失败」。
-        // 只用 XposedHelpers 硬编码混淆名、不依赖 DexKit；全程 runCatching，只打日志、不改宿主。
-        runCatching { com.lx.wxgroup.probe.ImageNetSceneProbe.install(lpparam) }
-            .onFailure { LogX.w("ImageNetSceneProbe install failed: ${it.javaClass.simpleName}") }
-
-        // ---- R73：真机观察「微X图片转发为何清晰」只读取证探针（hook 常驻、默认静默，
-        // 广播 op=microimg sub=on|off 开/关，无 sub → 回显 status）----
-        // 13 个只读 hook 落点（CDN 下载链 / 入队链 / 路径来源），终局判据 = j2.O before 读 r0.u。
-        // 只用 XposedHelpers 硬编码混淆名、不依赖 DexKit；全程 runCatching，只打日志、不改宿主。
-        runCatching { com.lx.wxgroup.probe.MicroXImageObserveProbe.install(lpparam) }
-            .onFailure { LogX.w("MicroXImageObserveProbe install failed: ${it.javaClass.simpleName}") }
-
-        // ---- R77 stock CDN 只读取证探针（广播 op=stockcdn）----
-        // 验证裁决 (b) 成立门槛：CDN addSendTask 是否触发 + 完成回调能否拿到大图路径出参。
-        // 6 个只读 hook（B6/m1e/m0l0/s0b/R5/j2R），只打日志、不改 param、不主动调宿主方法；
-        // 只用 XposedHelpers 硬编码混淆名、不依赖 DexKit；全程 runCatching，默认静默。
-        runCatching { com.lx.wxgroup.probe.StockCdnProbe.install(lpparam) }
-            .onFailure { LogX.w("StockCdnProbe install failed: ${it.javaClass.simpleName}") }
-
-        // ---- R86b B6 checkExist 最小步只读取证探针（广播 op=b6step sub=on 才启用）----
-        // 只存 classLoader + 反射找类 + 记 status，不 hook 任何方法；下发 B8/m1.e 是唯一宿主调用，
-        // C2 回调只读打 field_exist_whencheck/field_filemd5，不调 j6、不发消息、不写宿主字段。
-        // 默认静默（enabled=false），不持久化，冷启即静默；Keys 不新增键。
-        runCatching { com.lx.wxgroup.probe.B6CheckExistProbe.install(lpparam) }
-            .onFailure { LogX.w("B6CheckExistProbe install failed: ${it.javaClass.simpleName}") }
-
         // ---- 6.3 红包：领取界面弹出时自动点「拆红包」（默认关）----
         runCatching {
             RedPacket.install(lpparam)
@@ -422,7 +358,7 @@ class HookEntry : IXposedHookLoadPackage {
             EntryReceiver.register(context)
         }.onFailure { LogX.e("EntryReceiver register failed", it) }
 
-        // DexProbe 依赖 dexkit 的 libdexkit.so，本机一直加载不到（日志：
+        // DexKit 定位探针依赖 dexkit 的 libdexkit.so，本机一直加载不到（日志：
         // "libdexkit.so unavailable"），留着只是每次启动白跑一趟；锚点早已确定，摘除。
         LogX.i("boot completed. hooks: GroupBar/ConvFilter/PlusMenu")
     }

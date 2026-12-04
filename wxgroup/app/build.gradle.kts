@@ -16,8 +16,10 @@ android {
         // 刻意压低 targetSdk：模块 APK 不是普通应用，跟到最新 target 只会引来
         // 一堆与自己无关的行为变更（包可见性、后台启动限制等）
         targetSdk = 33
-        versionCode = 1
-        versionName = "0.3.5"
+        // 正式版 1.0.0（R102：调试设施全清，功能冻结）。历史 0.x 均为开发版。
+        // versionCode 与 versionName 对齐取 10000（1.0.0）：模块不上架，仅便于 adb install -r 覆盖区分版本。
+        versionCode = 10000
+        versionName = "1.0.0"
     }
 
     compileOptions {
@@ -38,6 +40,10 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // 模块 APK 走 LSPosed 加载、不上架应用市场，无需独立签名密钥。
+            // 复用 debug 签名保证 `adb install -r` 能直接覆盖开发版；
+            // 如需独立密钥，在此换成 signingConfigs.create("release") 并配 keystore。
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

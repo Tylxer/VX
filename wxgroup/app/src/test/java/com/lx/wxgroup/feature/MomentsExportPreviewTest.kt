@@ -494,6 +494,18 @@ class MomentsExportPreviewTest {
     }
 
     @Test
+    fun accountKeyOfRejectsPureNumberBracket() {
+        // R101 P2-8：预览侧曾自带正则 `[A-Za-z0-9_-]{3,64}`，会把 `A(2024)`/`B(2024)` 都解成 "2024"
+        // ⇒ 两个按年份建目录的好友被并成一张卡片。判据现已统一到 MomentsLogic.isWxidShaped（必须含字母）。
+        assertEquals("A(2024)", MomentsExportBrowser.accountKeyOf("A(2024)"))
+        assertEquals("B(2024)", MomentsExportBrowser.accountKeyOf("B(2024)"))
+        // 自定义微信号（含字母）仍然要认
+        assertEquals("abc-123", MomentsExportBrowser.accountKeyOf("张三(abc-123)"))
+        // unknown 不参与整理
+        assertEquals("未知用户(unknown)", MomentsExportBrowser.accountKeyOf("未知用户(unknown)"))
+    }
+
+    @Test
     fun renamedDirsMergeIntoOneMemberGroup() {
         // 真机场景：好友改名后历史导出留下两个目录，预览页原来并排显示成两个人
         val root = tmp.newFolder("renamed")

@@ -441,6 +441,17 @@ object Keys {
      */
     const val MOMENTS_VIDEO_FILL_CURSOR = "moments.video_fill_cursor"
 
+    /**
+     * 历史 txt 去链接的**轮转游标**（格式 `start/total`，见 `MomentsLogic.txtCleanStart`）。
+     *
+     * 语义：本轮从第几个文件开始洗，下轮接着往后推，扫到底回绕。原先只存在进程内的
+     * `AtomicLong runs` 里，**冷启即归零** ⇒ 微信每次重启都从第 0 个重新洗，
+     * 冷启频繁时第 `CLEAN_TXT_PER_RUN` 个之后永远轮不到（R101 P2-1）。
+     *
+     * ⚠️ 同 [MOMENTS_LAST_EXPORT_AT]：纯运行状态，**刻意不进 `Prefs.ALL`**。
+     */
+    const val MOMENTS_TXT_CLEAN_CURSOR = "moments.txt_clean_cursor"
+
     // —— 群发域 ——
     const val BROADCAST_INTERVAL_S = "broadcast.interval_s"
     const val BROADCAST_LAST_TEXT = "broadcast.last_text"

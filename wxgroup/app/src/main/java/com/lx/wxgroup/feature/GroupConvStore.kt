@@ -77,14 +77,15 @@ object GroupConvStore {
      * 投递一次自动同步（默认受 [SYNC_THROTTLE_MS] 节流）。
      *
      * 调用方只 post、不等待、不切线程；读现状 / 算计划 / 写库都在 [worker] 线程内串行
-     * 执行，主线程不再有任何全表读或写库。`force = true` 绕过节流（手动 `op=gcs
-     * sub=sync` 用，验收 SOP 依赖它立即灌库）。
+     * 执行，主线程不再有任何全表读或写库。`force = true` 绕过节流（R102 起诊断广播
+     * `op=gcs sub=sync` 已移除，force 仅由正式同步链路在需要立即灌库时使用）。
      *
      * **接受任务时即推进 [lastSyncMs]**（不等成功）：失败只打日志、不回滚时间戳，否则
      * 250ms 去抖会在窗口内忙循环反复重试。⚠️ 写库一旦出现 `FAIL` 产生的半行**不会被
      * 下一次 sync 自愈**（[readExisting] 取两表并集、[GroupConvPlan.plan] 对已存在
-     * username 只产 Update，repairSql/renameSql 都是 UPDATE、补不回缺失行），须 `op=gcs
-     * sub=clean` 全删重建；事务回滚用于**阻止半行产生**（见 [inTransaction]）。
+     * username 只产 Update，repairSql/renameSql 都是 UPDATE、补不回缺失行），需在分组管理里
+     * 删除该分组后重建（R102 起 `op=gcs sub=clean` 诊断入口已移除）；事务回滚用于
+     * **阻止半行产生**（见 [inTransaction]）。
      */
     fun postSync(force: Boolean = false) {
         worker.execute {
@@ -470,7 +471,7 @@ object GroupConvStore {
                 "降级为无事务直写（单线程串行仍保证我方无并发）")
             block(failures)
             if (failures.isNotEmpty()) {
-                say(out, "WARN 无事务降级下 ${failures.size} 条 SQL 失败，半行可能残留，需 op=gcs sub=clean 全删重建")
+                say(out, "WARN 无事务降级下 ${failures.size} 条 SQL 失败，半行可能残留，请在「分组管理」里删除该分组后重建")
                 throw failures.first()
             }
             return

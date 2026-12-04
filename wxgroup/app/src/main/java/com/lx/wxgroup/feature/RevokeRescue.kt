@@ -492,7 +492,7 @@ object RevokeRescue {
      * 改画**角标**：不插任何行，靠 `HintBadge` 挂 `onBindViewHolder`，
      * 在**原文那个 itemView** 上画一个小标签 ⇒ 物理上不可能与原文分离。
      *
-     * @return **恒为 0**（永远插不进去）。保留签名只为让 `arins` 调试 op 不炸。
+     * @return **恒为 0**（永远插不进去）。R21d 方案 1 已废，`insertHint` 保留仅为兼容旧调用，无对外入口。
      */
     @Deprecated("R21d 方案 1：不再往 message 表插行（负数 msgId 会让微信闪退 + 位置错位）")
     fun insertHint(talker: String, hintText: String): Long {

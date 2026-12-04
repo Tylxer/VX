@@ -71,7 +71,7 @@ object ForwardCdnFieldHook {
     @Volatile
     private var installed = false
 
-    /** 宿主 ClassLoader，由 [install] 保存，供 [arm] 只读探针找类。 */
+    /** 宿主 ClassLoader，由 [install] 保存（install 期完成全部类查找，运行期不再用）。 */
     @Volatile
     private var loader: ClassLoader? = null
 
@@ -290,22 +290,6 @@ object ForwardCdnFieldHook {
     fun status(): List<String> = listOf(
         "HEVC enabled=$hevcEnabled pending=${pendingMap.size} key=${Keys.FORWARD_TASK_FULLPATH_HEVC}"
     )
-
-    /**
-     * 保留 arm 签名供 FileSender / 探针用：**只做只读探针**，绝不解析路径、登记 pending、写宿主字段。
-     */
-    fun arm(talker: String, msgSvrId: Long, imgLocalId: Long) {
-        runCatching {
-            if (talker.isBlank() || msgSvrId <= 0L || imgLocalId <= 0L) return@runCatching
-            val cl = loader ?: return@runCatching
-            val d3cls = XposedHelpers.findClass("com.tencent.mm.modelimage.d3", cl)
-            val o8 = XposedHelpers.callStaticMethod(d3cls, "O8")
-            if (probeEnabled) probeR86c(talker, msgSvrId, imgLocalId, o8)
-            val r0 = XposedHelpers.callMethod(o8, "a3", talker, msgSvrId)
-            // 只读 a3（探针取证链）：结果不用于写侧解析/pending。
-            LogX.d("$TAG arm probe r0=${r0?.javaClass?.simpleName ?: "null"}")
-        }.onFailure { LogX.w("$TAG arm failed: ${it.javaClass.simpleName}") }
-    }
 
     /** R86c Q4b 只读探针开关（默认关，冷启静默）。 */
     fun turnProbe(on: Boolean) {

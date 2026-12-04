@@ -72,13 +72,13 @@ import java.io.File
  * ⚠️ 但**本类没有实现**它：`r5.j` 需要一个 `app/m` 实例（只读两个字段，可造），
  * 还要真机验证 `message` 表落库 `type=1090519089`。在 A 档（图片）真机通过之前不接，
  * 理由同全项目铁律「严禁猜微信内部 API」。
- * 探针已备好：`op=forward sub=fileb --es talker <wxid> --es val <path>`。
+ * 探针实现保留在 `FileSenderB`，但 R102 正式版已删除 `op=forward` 诊断入口（无对外触发）。
  *
  * ## 边界（诚实声明，与 [TextSender] 一致）
  * - `l1.a()` 返回的是「是否成功**入队**」，不是「对端已收到」；
  * - `g6(l1)` 返回 void，异步；
- * - 真机未验证 ⇒ 提前用 `op=forward sub=filerdy` 看就绪性，别把「没 prepare」
- *   误判成「发送失败」。
+ * - 真机未验证 ⇒ 就绪性走 `ForwardLogic.canResendFile` 静态判定，别把「没 prepare」
+ *   误判成「发送失败」（R102 起 `op=forward sub=filerdy` 诊断入口已移除）。
  */
 object FileSender {
 
@@ -154,19 +154,12 @@ object FileSender {
             return false
         }
         // R80 (a)：本目标发送前把源坏图 CDN 参数装进 pending（每目标各调一次）。
-        // forwardCtx 为空 / 取不到有效 imgLocalId·msgSvrId ⇒ 不 arm，由 hook 闸门安全降级。
+        // forwardCtx 为空 / 取不到有效 imgLocalId·msgSvrId ⇒ 不登记目标，由 hook 闸门安全降级。
         forwardCtx?.let { ctx ->
             if (ctx.imgLocalId > 0L && ctx.msgSvrId > 0L) {
                 // R86c 第4轮：key 必须是目标会话 wxid（对应 task.field_talker）。
                 // ⛔ 绝不能用 ctx.sourceChat（源会话）—— 否则与 task.field_talker 100% 不匹配、真机零生效。
-                // 且必须在 arm(...) 之前登记：arm 只做只读探针，不登记 pending。
                 ForwardCdnFieldHook.markTarget(wxid)
-                ForwardCdnFieldHook.arm(ctx.sourceChat, ctx.msgSvrId, ctx.imgLocalId)
-                // R86b 态③最小步：b6step 探针开启时，用同款真实 ctx 参数自动 arm 一次 checkExist
-                // （默认关 ⇒ 零动作；只读、不调 j6/不发额外消息）。
-                // R86c armfix：a3 源 talker 用 srcTalkerPrefix.trimEnd(':')（sourceChat 恒空 ⇒ 真机零生效），
-                // field_talker 用目标 wxid（stock「toUser=目标会话」），srcMsgId 供 Q2 回退。
-                com.lx.wxgroup.probe.B6CheckExistProbe.armFromForward(ctx.srcTalkerPrefix.trimEnd(':'), ctx.msgSvrId, wxid, ctx.srcMsgId)
             }
         }
         val f = File(path)

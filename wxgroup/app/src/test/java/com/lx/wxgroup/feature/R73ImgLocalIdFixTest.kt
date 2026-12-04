@@ -23,7 +23,6 @@ import java.io.File
  * - M2：删掉 `send` 第 4 参 `imgLocalId: Long = -1L` ⇒ [fileSenderSendSignatureCarriesImgLocalId] 变红。
  * - M3：把 `Snapshot.imgLocalId` 默认值从 -1 改成 0 ⇒ [snapshotDeclaresImgLocalIdDefaultMinusOne] 变红。
  * - M4：`resendFile` 不传 `snap.imgLocalId` ⇒ [forceForwardFeedsBothChains] 变红。
- * - M5：INP 探针删掉 `INP j2init m.a=` / `q1.B=` ⇒ [inpProbeLogsMaAndQ1B] 变红。
  * - M6：把 `q1.B` 改成 CDN_IMAGE 或重建 k2/ot5 ⇒ [noRedLineChanges] 变红。
  *
  * 注意：逻辑复刻用例不读生产源码，故不随上面源码变异变红；真正的锁在源码断言层。
@@ -34,7 +33,6 @@ class R73ImgLocalIdFixTest {
         private const val FILE_SENDER = "app/src/main/java/com/lx/wxgroup/core/FileSender.kt"
         private const val FORCE_FORWARD = "app/src/main/java/com/lx/wxgroup/feature/ForceForward.kt"
         private const val FORWARD_LOGIC = "app/src/main/java/com/lx/wxgroup/feature/ForwardLogic.kt"
-        private const val INP_PROBE = "app/src/main/java/com/lx/wxgroup/probe/ImageNetSceneProbe.kt"
         private const val NATIVE_LOGIC = "app/src/main/java/com/lx/wxgroup/feature/ForwardNativeLogic.kt"
     }
 
@@ -151,20 +149,6 @@ class R73ImgLocalIdFixTest {
         assertTrue(
             "fw.a 必须写派生值 fromImgId（不是直接 fi.fromImgId）",
             "setLongField(fw, \"a\", fromImgId)" in src
-        )
-    }
-
-    @Test
-    fun inpProbeLogsMaAndQ1B() {
-        val src = source(INP_PROBE)
-        assertTrue("INP 必须打 m.a", "INP j2init m.a=" in src)
-        assertTrue("INP 必须打 q1.B", "INP j2init q1.B=" in src)
-        assertTrue("m.a 必须读 hl0.m 的 a 字段", "getLongField(m, \"a\")" in src)
-        assertTrue("q1.B 必须读 hl0.q1 的 B 字段", "getObjectField(q1, \"B\")" in src)
-        assertTrue("必须保留 type 扫描兜底（混淆字段名不可靠）", "findObjectOfType" in src)
-        assertTrue(
-            "enabled 首行 return 纪律不变（H1+H2 各一次）",
-            src.lineSequence().count { it.trim() == "if (!enabled) return" } >= 2
         )
     }
 

@@ -292,6 +292,29 @@ object MomentsLogic {
     }
 
     /**
+     * 解析清洗轮转起点（语义见 `Keys.MOMENTS_TXT_CLEAN_CURSOR`，格式 `start/total`）。
+     *
+     * 容错：空串 / 脏值 / `n <= 0` 一律返回 0。
+     * ⚠️ 文件总数从 `total` 变了（新增导出 / 删了旧目录）⇒ 按 `start % n` 折算位置，
+     *   **不能直接丢掉游标**：丢掉就又回到「永远从 0 开始」的老毛病。
+     */
+    fun txtCleanStart(saved: String?, n: Int): Int {
+        if (n <= 0) return 0
+        val s = saved ?: return 0
+        val start = s.substringBefore('/').toIntOrNull() ?: return 0
+        val total = s.substringAfter('/', "").toIntOrNull() ?: 0
+        val pos = if (total == n) start else start % n
+        return pos.coerceIn(0, n - 1)
+    }
+
+    /** 下一轮游标：本轮从 [start] 扫了 [scanned] 个，总数 [n]（`start + scanned == n` 时回绕到 0） */
+    fun nextTxtCleanCursor(start: Int, scanned: Int, n: Int): String {
+        if (n <= 0) return ""
+        val next = ((start + scanned) % n + n) % n
+        return "$next/$n"
+    }
+
+    /**
      * 取该好友在 [root] 下的导出目录，并把历史上因昵称变更分裂出的同 wxid 目录并入。
      *
      * @param create `true`（默认，导出主循环用）：目录不存在就建出来。
@@ -356,7 +379,7 @@ object MomentsLogic {
         }
     }
 
-    /** [resolveAccountDir] 的结果：最终目录 + 这轮归并是否全部成功 */
+    /** [resolveAccountDir] 的结果：最终目录 + 这轮目录整理（归并 + 改名）是否全部成功 */
     private class Resolved(val dir: File, val mergeOk: Boolean)
 
     /** 扫 root → 选主 → 合并 →（有备注时）改名；只在 [accountDir] 的锁内调用 */
@@ -396,7 +419,8 @@ object MomentsLogic {
         }
         // 改名放在合并**之后**：先保证数据都归到一个目录里，改名只是换块牌子。
         // 没备注就不改名 —— 用户要的是「昵称改了不要另起炉灶」，不是「跟着昵称一直改」。
-        return Resolved(renameToRemarkName(keeper, want, safeName(remark).isNotEmpty()), ok)
+        val (dir, renamed) = renameToRemarkName(keeper, want, safeName(remark).isNotEmpty())
+        return Resolved(dir, ok && renamed)
     }
 
     /**
@@ -404,18 +428,28 @@ object MomentsLogic {
      *
      * 真机样本：好友 `nickname=11🐰 / conRemark=菟纸姐姐`，磁盘上却叫 `11🐰(wxid…)` 和
      * `菟纸小姐姐🐰(wxid…)` —— 只合并不改名，用户会看到一个自己认不出的文件夹名。
+     *
+     * @return 最终目录 + 这轮改名是否算成功（false ⇒ 调用方别写缓存，下轮再试）
+     *
+     * ⚠️ 当前 `Resolved.mergeOk` 只被 [accountDir] 的缓存写入判据读取，而那里另有一条
+     * `nameOk`（`dir.name == wantName`）**在本函数失败时必然为 false** ⇒ 这一位对缓存决策
+     * 没有额外作用（R101 复核 O-4）。保留它的理由是把「这轮目录整理是否全部成功」收成
+     * **单一判据**，不再依赖 `nameOk` 那条按名字反推的旁路；将来若 `nameOk` 调整，
+     * 缓存保护仍然成立。
      */
-    private fun renameToRemarkName(keeper: File, want: String, hasRemark: Boolean): File {
-        if (!hasRemark || keeper.name == want) return keeper
+    private fun renameToRemarkName(keeper: File, want: String, hasRemark: Boolean): Pair<File, Boolean> {
+        if (!hasRemark || keeper.name == want) return keeper to true
         val target = File(keeper.parentFile, want)
-        if (target.exists()) return keeper // 目标名已被占（理论上选主时就该选它），不动
+        // 目标名已被占：不算「失败」。选主判据本应选它却选错了，保持旧名、下轮重判；
+        // 注意这仍会让 `nameOk=false` ⇒ 本轮不写缓存（与 R101 之前行为一致）。
+        if (target.exists()) return keeper to true
         return if (runCatching { keeper.renameTo(target) }.getOrDefault(false)) {
             logI("DIRRENAME ${keeper.name} -> $want")
-            target
+            target to true
         } else {
-            // 改名失败不影响导出：继续用旧名写，下次再试
+            // 改名失败不影响导出：继续用旧名写，下次再试；但要让上层知道这轮没整理干净
             logW("DIRRENAME fail ${keeper.name} -> $want")
-            keeper
+            keeper to false
         }
     }
 

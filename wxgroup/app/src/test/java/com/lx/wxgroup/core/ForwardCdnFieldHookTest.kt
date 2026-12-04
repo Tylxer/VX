@@ -11,12 +11,12 @@ import java.io.File
  * 避免 KDoc 里引用的死字符串造成假绿。
  *
  * 锁的层次：
- * 1. 契约：object 单例 + install/arm/markTarget/turn/status/clear(wxid)
+ * 1. 契约：object 单例 + install/markTarget/turn/status/clear(wxid)
  * 2. hook 点：唯一 m1.e before（不新增 j2.R hook），before 首行开关闸门
  * 3. 反 M1：取根来自 task.field_fullpath，不依赖 r0 String 字段含 /MicroMsg/
  * 4. 判据：REF_MD5_PRE=cff4f5a5、禁 xml .msg.img.$md5、0ef205c1 只作门禁、命中数==1
  * 5. 隔离：field_talker keyed + ConcurrentHashMap + 条件 remove，无 ThreadLocal/finally remove
- * 6. FileSender：markTarget(wxid) 在 arm 前、clear(wxid) 覆盖两条失败路径、不用 sourceChat 当 key
+ * 6. FileSender：markTarget(wxid) 覆盖转发入口、clear(wxid) 覆盖两条失败路径、不用 sourceChat 当 key
  * 7. 五项真实文本变异各自判红（判定函数与主测共用，自变量唯一）
  */
 class ForwardCdnFieldHookTest {
@@ -36,8 +36,6 @@ class ForwardCdnFieldHookTest {
         val code = codeLines(source(HOOK))
         assertTrue("必须是 object 单例", code.any { "object ForwardCdnFieldHook" in it })
         assertTrue("install 签名", code.any { "fun install(lpparam: XC_LoadPackage.LoadPackageParam)" in it })
-        assertTrue("arm 签名保留供 FileSender/探针用",
-            code.any { "fun arm(talker: String, msgSvrId: Long, imgLocalId: Long)" in it })
         assertTrue("新增 markTarget(wxid)", code.any { "fun markTarget(wxid: String)" in it })
         assertTrue("新增 turn(on)", code.any { "fun turn(on: Boolean)" in it })
         assertTrue("新增 status()", code.any { "fun status():" in it })
@@ -79,7 +77,7 @@ class ForwardCdnFieldHookTest {
                 code.none { "param.result" in it })
         assertTrue("不得写 r0 字段",
             code.none { Regex("set(?:Object|Long|Int|Boolean)Field\\(\\s*r0").containsMatchIn(it) })
-        assertTrue("arm 不得解析 localPath/originPath（M1 同源 skip）",
+        assertTrue("hook 侧不得解析 localPath/originPath（M1 同源 skip）",
             code.none { "localPath" in it } && code.none { "resolveOriginFullpath" in it })
     }
 
@@ -143,22 +141,18 @@ class ForwardCdnFieldHookTest {
 
     // ------------------------------------------------------ 6. FileSender / 接线（裁决 §3.6 第5条）
 
-    /** markTarget(wxid) 必须在 arm 前，clear(wxid) 覆盖两条失败路径，绝不能用 sourceChat 当 key。 */
+    /** markTarget(wxid) 覆盖转发入口，clear(wxid) 覆盖两条失败路径，绝不能用 sourceChat 当 key。 */
     @Test
     fun fileSenderWiringKeyed() {
         val fs = codeLines(source(FILE_SENDER))
         val mark = fs.indexOfFirst { "ForwardCdnFieldHook.markTarget(wxid)" in it }
-        val arm = fs.indexOfFirst { "ForwardCdnFieldHook.arm(" in it }
         assertTrue("FileSender 必须调 markTarget(wxid)", mark >= 0)
-        assertTrue("markTarget(wxid) 必须在 arm(...) 之前", arm >= 0 && mark < arm)
         assertTrue("⛔ 绝不能把 ctx.sourceChat 当 key",
             fs.none { "markTarget(ctx.sourceChat)" in it })
-        assertTrue("arm 仍用 ctx.sourceChat 查源消息（探针用），不改",
-            fs.any { "ForwardCdnFieldHook.arm(ctx.sourceChat, ctx.msgSvrId, ctx.imgLocalId)" in it })
         assertTrue("clear(wxid) 覆盖 queued=false 与 onFailure 两条失败路径",
             fs.count { "ForwardCdnFieldHook.clear(wxid)" in it } >= 2)
         assertTrue("不再有旧无参 clear()", fs.none { "ForwardCdnFieldHook.clear()" in it })
-        assertTrue("arm 条件仍是 imgLocalId>0 && msgSvrId>0",
+        assertTrue("登记条件仍是 imgLocalId>0 && msgSvrId>0",
             fs.any { "ctx.imgLocalId > 0L && ctx.msgSvrId > 0L" in it })
         assertTrue("q1.a()/g6/l1.a() 序列保留",
             fs.any { "callMethod(q1, \"a\")" in it } &&
@@ -166,7 +160,7 @@ class ForwardCdnFieldHookTest {
                 fs.any { "callMethod(l1, \"a\")" in it })
     }
 
-    /** HookEntry 只保留 ForwardCdnFieldHook.install；Keys 只留新 Key；EntryReceiver hevc 分支替换 r0e。 */
+    /** HookEntry 只保留 ForwardCdnFieldHook.install；Keys 只留新 Key；EntryReceiver 已无调试广播分支。 */
     @Test
     fun wiringAndBroadcastSwitches() {
         val he = codeLines(source(HOOK_ENTRY))
@@ -179,15 +173,9 @@ class ForwardCdnFieldHookTest {
         assertTrue("旧 Key FORWARD_R0E_HEVC 必须删除（不留两个 Key）",
             keys.none { "FORWARD_R0E_HEVC" in it })
 
+        // 调试广播（含 hevc/p3/r86c/stockcdn 等 op）已随正式版清理整体移除，只锁 r0e 不复现。
         val er = codeLines(source(ENTRY_RECEIVER))
-        assertTrue("新增 hevc 广播分支", er.any { "\"hevc\" ->" in it })
         assertTrue("删除 r0e 分支", er.none { "\"r0e\" ->" in it })
-        assertTrue("hevc 调 turn/status",
-            er.any { "ForwardCdnFieldHook.turn(true)" in it } &&
-                er.any { "ForwardCdnFieldHook.status()" in it })
-        assertTrue("保留 r86c 探针分支（probeEnabled 依赖）", er.any { "\"r86c\" ->" in it })
-        assertTrue("保留 stockcdn r0= 回显（probeEnabled）",
-            er.any { "StockCdnProbe.r86cEnabled" in it })
     }
 
     // ------------------------------------------------------ 7. 五项真实文本变异各自判红

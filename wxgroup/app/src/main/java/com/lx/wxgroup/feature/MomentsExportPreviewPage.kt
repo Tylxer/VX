@@ -128,9 +128,6 @@ object MomentsExportBrowser {
         val videoCount: Int get() = moments.sumOf { it.videos.size }
     }
 
-    /** 像账号 id 的括号内容才配当账户键（见 [accountKeyOf] 的注释） */
-    private val ACCOUNT_ID = Regex("""[A-Za-z0-9_-]{3,64}""")
-
     /**
      * 把「同一好友的不同目录」映射到同一个键：`张三(wxid_a)` 与 `张三改名(wxid_a)` ⇒ 都是 `wxid_a`。
      *
@@ -141,20 +138,15 @@ object MomentsExportBrowser {
      *
      * ⛔ 第 3 条只能是「各自为键」，不能落到一个公共的占位键：不认识的目录互相合并 =
      * `李四` 和 `手写目录` 的动态被并到一个人名下（比重复显示更糟，等于数据串台）。
-     * ⛔ 括号内容必须是 ASCII 账号形状（[ACCOUNT_ID]）才算 wxid：昵称本身以括号结尾而 wxid 缺失时
+     * ⛔ 括号内容必须是账号形状才算 wxid：昵称本身以括号结尾而 wxid 缺失时
      * 目录会是 `张(三)`，把里面的「三」当键会让 `李(三)` 也并进来。
+     *
+     * 判据唯一真源在 `MomentsLogic.wxidFromDirName`（内部走 `isWxidShaped`，该函数是 private，
+     * 故此处不复用其符号），预览侧不再自带正则副本（R101 P2-8）：原先这里的
+     * `[A-Za-z0-9_-]{3,64}` 不要求含字母，会把 `A(2024)` / `B(2024)` 这种按年份建的目录
+     * 解成同一个键 `2024`，两人的动态被并成一张卡片。
      */
-    fun accountKeyOf(userDir: String): String {
-        if (userDir.endsWith(")")) {
-            val i = userDir.lastIndexOf('(')
-            if (i >= 0) {
-                val inner = userDir.substring(i + 1, userDir.length - 1)
-                if (ACCOUNT_ID.matches(inner)) return inner
-            }
-        }
-        // 只剩 wxid（无括号）与「认不出来」两种情况，键都是目录名自身
-        return userDir
-    }
+    fun accountKeyOf(userDir: String): String = MomentsLogic.wxidFromDirName(userDir) ?: userDir
 
     /** 扫描导出根目录；目录不存在/不可读返回 exists=false，不抛异常 */
     fun scan(rootPath: String): ScanResult {
@@ -470,7 +462,23 @@ internal object MomentsPreviewUi {
     /** 当前正在播放的弹窗。同一时刻只允许一个 MediaPlayer 出声，否则两段音轨叠在一起 */
     private var playingDialog: AlertDialog? = null
 
+    /**
+     * 关掉正在播放的弹窗。
+     * ⛔ **先置空再 dismiss**：dismiss 在窗口已 detach / Activity 已销毁时会抛
+     * `IllegalArgumentException`，若先 dismiss 后置空，异常一旦抛出（哪怕被 runCatching 吞掉）
+     * 这个静态字段就永久持有已销毁 Activity 的 Dialog（R101 P2-5）。
+     */
+    private fun closePlaying() {
+        val d = playingDialog ?: return
+        playingDialog = null
+        runCatching { d.dismiss() }
+    }
+
+    /** 面板整体关闭时释放播放器；用 val 持有同一实例，Panel.addCloseHook 靠 `===` 去重 */
+    private val panelCloseHook: () -> Unit = { closePlaying() }
+
     fun showDetail(ctx: Context, m: MomentsExportBrowser.Moment) {
+        closePlaying()
         val pad = UiKit.dp(ctx, 16)
         val box = ScrollView(ctx).apply { setPadding(pad, pad, pad, pad) }
         val inner = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -549,8 +557,10 @@ internal object MomentsPreviewUi {
      * 直接按文件路径读，不经过 Uri 暴露检查，最省事也最稳。
      */
     fun playVideo(ctx: Context, f: File) {
+        // 面板整体关闭时要释放播放器（Dialog 不属于 Panel）；先注册钩子再关旧的
+        Panel.addCloseHook(panelCloseHook)
         // 再点别的视频：先把上一个关掉（它的 dismiss 里会 stopPlayback 释放）
-        playingDialog?.let { runCatching { it.dismiss() } }
+        closePlaying()
         val vv = VideoView(ctx).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
